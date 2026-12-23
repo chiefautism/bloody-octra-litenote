@@ -1,0 +1,156 @@
+// Live 4-validator BFT cluster test over real loopback TCP sockets.
+// Validators exchange framed MSG_CONS_VOTE (0x31) messages over TCP and produce a valid CommitCertificate.
+
+priv fn encode_vote_oce1(v: Vote) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(v.chain_id)
+    w.put_u64(v.epoch_id)
+    w.put_u32(v.round)
+    w.put_u8(vote_type_to_u8(v.vote_type))
+    w.put_hash32(v.proposal_id)
+    w.put_str(v.validator)
+    w.put_sig64(v.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+priv fn decode_vote_oce1(raw: [u8]) -> Vote fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = r.get_str()?
+    let epoch_id = r.get_u64()?
+    let round = r.get_u32()?
+    let vt_u8 = r.get_u8()?
+    let vote_type = if vt_u8 == 1u8 { VoteType.Prevote } else { VoteType.Precommit }
+    let proposal_id = r.get_hash32()?
+    let validator = r.get_str()?
+    let signature = r.get_sig64()?
+    Vote { chain_id, epoch_id, round, vote_type, proposal_id, validator, signature }
+}
+
+priv fn cluster_seed(k: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = k + i.to_u8()
+    }
+    s
+}
+
+test "4-validator live TCP BFT cluster collects votes over sockets and commits" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let s1 = cluster_seed(1u8)
+        let s2 = cluster_seed(2u8)
+        let s3 = cluster_seed(3u8)
+        let s4 = cluster_seed(4u8)
+        let a1 = address_from_seed(s1)
+        let a2 = address_from_seed(s2)
+        let a3 = address_from_seed(s3)
+        let a4 = address_from_seed(s4)
+
+        let vs = ValidatorSet.new([
+            ValidatorInfo { address: a1.clone(), pubkey: std.crypto.ed25519_public(s1), stake: 100 },
+            ValidatorInfo { address: a2.clone(), pubkey: std.crypto.ed25519_public(s2), stake: 100 },
+            ValidatorInfo { address: a3.clone(), pubkey: std.crypto.ed25519_public(s3), stake: 100 },
+            ValidatorInfo { address: a4.clone(), pubkey: std.crypto.ed25519_public(s4), stake: 100 },
+        ])
+        let policy = QuorumPolicy { count_epoch: 0, stake_epoch: .Some(1), round_epoch: .None }
+        let eng = ConsensusEngine.new("octra-cluster", 1, policy, move vs)
+
+        let header = EpochHeader {
+            proto_version: PROTO_VERSION_CURRENT
+            chain_id: "octra-cluster"
+            epoch_id: 1
+            prev_state_root: nil_hash()
+            tx_list_hash: tx_list_hash([])
+            receipt_root: receipt_root([])
+            proposed_state_root: hash("state", std.bytes.of_str("cluster-epoch-1").view_of())
+            parent_commit_hash: nil_hash()
+            creator_addr: a1.clone()
+            txid_hi: 10
+            ts_bits: 0
+        }
+        let pid = proposal_id(header)
+        assert eng.on_proposal(move header)
+
+        // Bind a real TCP P2P listener for the collector validator
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        let v_send = [
+            sign_vote(Vote { chain_id: "octra-cluster", epoch_id: 1, round: 0, vote_type: .Prevote, proposal_id: pid, validator: a1.clone(), signature: [0u8; 64] }, s1),
+            sign_vote(Vote { chain_id: "octra-cluster", epoch_id: 1, round: 0, vote_type: .Prevote, proposal_id: pid, validator: a2.clone(), signature: [0u8; 64] }, s2),
+            sign_vote(Vote { chain_id: "octra-cluster", epoch_id: 1, round: 0, vote_type: .Prevote, proposal_id: pid, validator: a3.clone(), signature: [0u8; 64] }, s3),
+            sign_vote(Vote { chain_id: "octra-cluster", epoch_id: 1, round: 0, vote_type: .Precommit, proposal_id: pid, validator: a1.clone(), signature: [0u8; 64] }, s1),
+            sign_vote(Vote { chain_id: "octra-cluster", epoch_id: 1, round: 0, vote_type: .Precommit, proposal_id: pid, validator: a2.clone(), signature: [0u8; 64] }, s2),
+            sign_vote(Vote { chain_id: "octra-cluster", epoch_id: 1, round: 0, vote_type: .Precommit, proposal_id: pid, validator: a3.clone(), signature: [0u8; 64] }, s3),
+        ]
+
+        // Stream all 6 signed BFT votes over real TCP P2P frames concurrently
+        let received: Vec<Vote> = []
+        let recv_errs: u64 = 0
+        let send_errs: u64 = 0
+        scope {
+            let sender_task = fork {
+                let errs: u64 = 0
+                for i in 0..v_send.len() {
+                    let ok = try {
+                        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                        defer { std.sys.Net.close_quiet(move fd) }
+                        let payload = encode_vote_oce1(v_send[i])
+                        send_frame_tcp(fd, Frame { msg_type: MSG_CONS_VOTE, payload })?
+                        true
+                    } catch {
+                        FrameError { .. } => false
+                        std.sys.IoError { .. } => false
+                    }
+                    if !ok {
+                        errs += 1
+                    }
+                }
+                errs
+            }
+            for _ in 0..6u64 {
+                let ok = try {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer { std.sys.Net.close_quiet(move conn) }
+                    let frame = recv_frame_tcp(conn)?
+                    if frame.msg_type == MSG_CONS_VOTE {
+                        let v = decode_vote_oce1(frame.payload.view_of())?
+                        received.push(move v)
+                    }
+                    true
+                } catch {
+                    FrameError { .. } => false
+                    OceError { .. } => false
+                    std.sys.IoError { .. } => false
+                }
+                if !ok {
+                    recv_errs += 1
+                }
+            }
+            send_errs = std.tasks.Task.join_ok(move sender_task)
+        }
+        assert send_errs == 0 && recv_errs == 0 && received.len() == 6
+
+        // Feed all received TCP votes into the BFT consensus engine
+        for i in 0..received.len() {
+            let v = received[i]
+            let _ = eng.on_vote(Vote {
+                chain_id: v.chain_id.clone()
+                epoch_id: v.epoch_id
+                round: v.round
+                vote_type: v.vote_type
+                proposal_id: v.proposal_id
+                validator: v.validator.clone()
+                signature: v.signature
+            })
+        }
+
+        assert eng.step == .Committed
+        let cert = match eng.build_certificate() {
+            .Some(c) => c
+            .None => { assert false; return }
+        }
+        assert validate_certificate(policy, "octra-cluster", eng.validator_set, cert) == .Valid
+    }
+}

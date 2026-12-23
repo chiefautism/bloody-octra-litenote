@@ -124,6 +124,32 @@ priv fn cmd_verify_tx(raw_json: str) -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
+priv fn cmd_devnet_probe(endpoint: str, cfg_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let addr = std.sys.SocketAddr.parse(endpoint) catch {
+        std.Malformed { .. } => { write_line("error: invalid endpoint $endpoint"); return 1u8 }
+    }
+    let cfg = load_network_env(cfg_path) catch {
+        std.sys.IoError { .. } => { write_line("error: could not read $cfg_path"); return 1u8 }
+        std.Malformed { .. } => { write_line("error: invalid utf-8 in $cfg_path"); return 1u8 }
+    }
+    let seed = std.crypto.ed25519_keygen() catch {
+        std.os.Errno { .. } => { write_line("error: keygen failed"); return 1u8 }
+    }
+    let nonce = std.crypto.ed25519_keygen() catch {
+        std.os.Errno { .. } => { write_line("error: nonce failed"); return 1u8 }
+    }
+    let ack = dial_octra_devnet_peer(addr, cfg, seed, nonce) catch {
+        FrameError { msg } => { write_line("devnet frame error: $msg"); return 1u8 }
+        OceError { msg } => { write_line("devnet oce1 error: $msg"); return 1u8 }
+        std.sys.IoError { .. } => { write_line("devnet io error connecting to $endpoint"); return 1u8 }
+        std.Malformed { .. } => { write_line("devnet malformed config hash"); return 1u8 }
+    }
+    let sig_ok = verify_p2p_hello(ack.hello)
+    let root_hex = std.enc.hex_32(ack.hello.best_root)
+    write_line("{\"connected\":true,\"endpoint\":\"$endpoint\",\"chain_id\":\"${ack.hello.chain_id}\",\"proto_version\":${ack.hello.proto_version},\"node_addr\":\"${ack.hello.node_addr}\",\"best_epoch\":${ack.hello.best_epoch},\"best_root\":\"$root_hex\",\"sig_valid\":$sig_ok}")
+    0u8
+}
+
 priv fn cmd_p2p_ping(endpoint: str) -> u8 needs { std.sys.Stdio, std.sys.Net } {
     let addr = std.sys.SocketAddr.parse(endpoint) catch {
         std.Malformed { .. } => {
@@ -242,6 +268,9 @@ pub fn main() -> u8 {
         }
         if cmd == "p2p-ping" && args.len() >= 2 {
             return cmd_p2p_ping(args[1])
+        }
+        if cmd == "devnet-probe" && args.len() >= 3 {
+            return cmd_devnet_probe(args[1], args[2])
         }
         if cmd == "sync-verify" && args.len() >= 3 {
             return cmd_sync_verify(args[1], args[2])

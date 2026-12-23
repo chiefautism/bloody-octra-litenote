@@ -1,0 +1,119 @@
+// Property-based BFT safety tests using Blood's native std.Tape + automatic shrinking.
+
+priv fn pb_seed(idx: u64) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = ((idx * 17 + i * 31 + 7) & 0xFF).to_u8()
+    }
+    s
+}
+
+test "property: bft quorum intersection guarantees safety across arbitrary validator sets" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    // Choose n in [4..15] validators with varying stakes.
+    let n = 4 + random.pick(12)
+    let validators: Vec<ValidatorInfo> = Vec.with_capacity(n)
+    for i in 0..n {
+        let stake = 10 + random.pick(500)
+        validators.push(ValidatorInfo { address: "octVal$i", pubkey: [0u8; 32], stake })
+    }
+    let vs = ValidatorSet.new(move validators)
+    let policy = QuorumPolicy { count_epoch: 0, stake_epoch: .Some(1), round_epoch: .None }
+
+    // Draw two random unique subsets A and B of validators.
+    let set_a: Set<str> = Set.new()
+    let set_b: Set<str> = Set.new()
+    let list_a: Vec<str> = []
+    let list_b: Vec<str> = []
+    for i in 0..n {
+        let addr = vs.validators[i].address.clone()
+        if random.pick(2) == 1 {
+            let _ = set_a.insert(addr.clone())
+            list_a.push(addr.clone())
+        }
+        if random.pick(2) == 1 {
+            let _ = set_b.insert(addr.clone())
+            list_b.push(move addr)
+        }
+    }
+
+    // Core BFT safety invariant: if BOTH A and B have stake quorum (>2/3),
+    // their intersection MUST have > 1/3 of total stake (so >=1 honest validator overlaps).
+    let both_quorum = has_quorum(policy, 1, vs, list_a) && has_quorum(policy, 1, vs, list_b)
+    let overlap_stake: u64 = 0
+    for i in 0..n {
+        let v = vs.validators[i]
+        if set_a.contains(v.address) && set_b.contains(v.address) {
+            overlap_stake += v.stake
+        }
+    }
+    assert !both_quorum || overlap_stake * 3 > vs.total_stake()
+}
+
+test "property: byzantine minority (<1/3) equivocating cannot forge conflicting commit" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n: u64 = 4
+    let validators: Vec<ValidatorInfo> = Vec.with_capacity(n)
+    let seeds: Vec<[u8; 32]> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = pb_seed(100 + i)
+        validators.push(ValidatorInfo { address: address_from_seed(s), pubkey: std.crypto.ed25519_public(s), stake: 100 })
+        seeds.push(s)
+    }
+    let creator = validators[0].address.clone()
+    let vs = ValidatorSet.new(move validators)
+    let policy = QuorumPolicy { count_epoch: 0, stake_epoch: .None, round_epoch: .None }
+
+    let h_a = EpochHeader {
+        proto_version: PROTO_VERSION_CURRENT
+        chain_id: "octra-safety"
+        epoch_id: 5
+        prev_state_root: nil_hash()
+        tx_list_hash: tx_list_hash([])
+        receipt_root: receipt_root([])
+        proposed_state_root: hash("state", std.bytes.of_str("A").view_of())
+        parent_commit_hash: nil_hash()
+        creator_addr: creator.clone()
+        txid_hi: 1
+        ts_bits: 0
+    }
+    let h_b = EpochHeader {
+        proto_version: PROTO_VERSION_CURRENT
+        chain_id: "octra-safety"
+        epoch_id: 5
+        prev_state_root: nil_hash()
+        tx_list_hash: tx_list_hash([])
+        receipt_root: receipt_root([])
+        proposed_state_root: hash("state", std.bytes.of_str("B").view_of())
+        parent_commit_hash: nil_hash()
+        creator_addr: creator
+        txid_hi: 2
+        ts_bits: 0
+    }
+    let pid_b = proposal_id(h_b)
+    // Only 1 Byzantine validator (out of 4, < 1/3) signs B; even if it spams duplicates, B must never validate.
+    let byz = random.pick(n)
+    let spam = 1 + random.pick(4)
+    let bad_pcs: Vec<Vote> = []
+    for _ in 0..spam {
+        bad_pcs.push(sign_vote(Vote {
+            chain_id: "octra-safety"
+            epoch_id: 5
+            round: 0
+            vote_type: .Precommit
+            proposal_id: pid_b
+            validator: vs.validators[byz].address.clone()
+            signature: [0u8; 64]
+        }, seeds[byz]))
+    }
+    let cert_b = CommitCertificate {
+        chain_id: "octra-safety"
+        epoch_id: 5
+        commit_round: 0
+        proposal_id: pid_b
+        header: move h_b
+        precommits: move bad_pcs
+    }
+    assert validate_certificate(policy, "octra-safety", vs, cert_b) != .Valid
+    let _ = h_a
+}

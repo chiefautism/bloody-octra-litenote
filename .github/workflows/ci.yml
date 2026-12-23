@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain prerequisites (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Blood version
+        run: blood --version
+
+      - name: Run Blood test suite (golden vectors, BFT property tests, live TCP cluster)
+        run: blood test
+
+      - name: Run Blood check & lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Build native octra_node binary
+        run: |
+          blood build main -o ./octra_node
+          ./octra_node version
+          ./octra_node demo
+
+      - name: Build WebAssembly light client (Linux with wasm-ld)
+        if: runner.os == 'Linux'
+        run: |
+          blood build octra_wasm --target wasm32-unknown-unknown --emit cdylib -o ./octra_light.wasm
+          ls -lh ./octra_light.wasm
+          gzip -k ./octra_light.wasm && ls -lh ./octra_light.wasm.gz

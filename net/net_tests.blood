@@ -122,3 +122,18 @@ test "live tcp p2p hello handshake over loopback" {
         assert got_client is .Some(c) && c.node_addr == "octClient" && c.head_epoch == 41
     }
 }
+
+test "exact binary OCE1 P2pHello encode decode and Ed25519 verify" {
+    let seed: [u8; 32] = [7u8; 32]
+    let nonce: [u8; 32] = [9u8; 32]
+    let cfg_hash = hash("cfg", std.bytes.of_str("devnet").view_of())
+    let best_root = hash("root", std.bytes.of_str("epoch100").view_of())
+    let h = make_signed_p2p_hello("octra-devnet-9871-cluster", cfg_hash, 19000u16, 100, best_root, nonce, seed)
+    assert verify_p2p_hello(h)
+    let raw = encode_p2p_hello(h)
+    let h2 = decode_p2p_hello(raw.view_of())?
+    assert h2.chain_id == "octra-devnet-9871-cluster"
+    assert h2.proto_version == P2P_PROTO_VERSION
+    assert h2.best_epoch == 100
+    assert verify_p2p_hello(h2)
+}

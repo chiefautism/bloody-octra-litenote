@@ -1,0 +1,9 @@
+Package {
+    name: "octra_wasm"
+    deps: [
+        Dep { name: "octra_core" }
+    ]
+    ffi: Ffi {
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

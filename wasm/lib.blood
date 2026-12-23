@@ -1,0 +1,21 @@
+// WebAssembly light-client C-ABI exports for Octra address validation and sealed plaintext hashing.
+// Build with: blood build octra_wasm --target wasm32-unknown-unknown --emit cdylib -o octra_light.wasm
+
+@export("octra_is_valid_address")
+pub fn octra_is_valid_address(addr_bytes: [u8]) -> i32 {
+    let s = std.text.from_utf8_slice(addr_bytes) catch {
+        std.Malformed { .. } => return 0i32
+    }
+    if is_valid_address(s) { 1i32 } else { 0i32 }
+}
+
+@export("octra_verify_address_pubkey")
+pub fn octra_verify_address_pubkey(addr_bytes: [u8], pub_b64_bytes: [u8]) -> i32 {
+    let addr = std.text.from_utf8_slice(addr_bytes) catch {
+        std.Malformed { .. } => return 0i32
+    }
+    let pk = std.text.from_utf8_slice(pub_b64_bytes) catch {
+        std.Malformed { .. } => return 0i32
+    }
+    if verify_address_pubkey(addr, pk) { 1i32 } else { 0i32 }
+}
