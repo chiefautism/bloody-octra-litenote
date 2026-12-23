@@ -22,6 +22,7 @@ pub struct LiteNode {
     pub config: NetworkConfig
     pub ledger: Ledger
     pub staking: StakingState
+    pub vm: ProgramVm
     pub mempool: Mempool
     pub peers: PeerRegistry
     pub tx_seen: TxSeen
@@ -44,6 +45,7 @@ pub fn LiteNode.new(move config: NetworkConfig) -> LiteNode {
         config: move config
         ledger: Ledger.new()
         staking: StakingState.new()
+        vm: ProgramVm.new()
         mempool: Mempool.new()
         peers: move peers
         tx_seen: TxSeen.with_cap(10000)
@@ -81,17 +83,115 @@ pub fn LiteNode.submit_tx(mut n: LiteNode, move tx: Transaction) -> str fails { 
     h
 }
 
+priv fn execute_tx_on_node(mut n: LiteNode, tx: Transaction) -> u64 fails { LedgerError } {
+    let fee = std.num.parse_u64(tx.ou) ?? 0
+    let amount = std.num.parse_u64(tx.amount) ?? 0
+    match tx.op_type {
+        .ValidatorBond => {
+            let pk = match tx.public_key { .Some(k) => k.clone(), .None => "" }
+            // Charge fee & advance nonce via zero-amount transfer, then lock bond.
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee + amount { fail LedgerError { msg: "insufficient balance for bond+fee" } }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            n.staking.bond_validator(mut n.ledger, tx.from, pk, amount)?
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .ValidatorExit => {
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee { fail LedgerError { msg: "insufficient balance for fee" } }
+            n.staking.request_exit(tx.from, n.ledger.head_epoch + 1)?
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .ValidatorWithdraw => {
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee { fail LedgerError { msg: "insufficient balance for fee" } }
+            let _ = n.staking.withdraw_bond(mut n.ledger, tx.from, n.ledger.head_epoch + 1)?
+            let updated = n.ledger.get_account(tx.from)
+            updated.balance -= fee
+            updated.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move updated)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .Op01Burn => {
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee + amount { fail LedgerError { msg: "insufficient balance for burn+fee" } }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            n.staking.burn_tokens(mut n.ledger, tx.from, amount)?
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .ProgramDeploy => {
+            let code = match tx.encrypted_data { .Some(c) => c.clone(), .None => "" }
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee { fail LedgerError { msg: "insufficient balance for deploy fee" } }
+            let _ = n.vm.deploy(tx.from, tx.nonce, code) catch { VmError { msg } => fail LedgerError { msg } }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .ProgramExec | .LegacyCall | .CircleCall => {
+            let script = match tx.message { .Some(m) => m.clone(), .None => "" }
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee { fail LedgerError { msg: "insufficient balance for call fee" } }
+            let _ = n.vm.exec(tx.to_, script, fee) catch { VmError { msg } => fail LedgerError { msg } }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        _ => {
+            let _ = n.ledger.apply_tx(tx)?
+            fee
+        }
+    }
+}
+
 pub fn LiteNode.produce_epoch(mut n: LiteNode) -> EpochSummary {
     let batch = n.mempool.drain_batch(n.config.proposal_max_txs, n.config.proposal_max_ou)
     let applied: u64 = 0
+    let fee_pool: u64 = 0
     for i in 0..batch.len() {
-        let ok = try {
-            let _ = n.ledger.apply_tx(batch[i])?
-            true
-        } catch { LedgerError { .. } => false }
-        if ok {
+        let got_fee = try {
+            execute_tx_on_node(mut n, batch[i])?
+        } catch { LedgerError { .. } => 0 }
+        if got_fee > 0 {
             applied += 1
+            fee_pool += got_fee
         }
+    }
+    if fee_pool > 0 {
+        let _ = n.staking.distribute_epoch_rewards(mut n.ledger, fee_pool)
     }
     n.ledger.commit_epoch(applied)
 }
@@ -99,14 +199,18 @@ pub fn LiteNode.produce_epoch(mut n: LiteNode) -> EpochSummary {
 pub fn LiteNode.produce_epoch_durable(mut n: LiteNode) -> EpochSummary needs { std.sys.Fs } fails { std.sys.IoError } {
     let batch = n.mempool.drain_batch(n.config.proposal_max_txs, n.config.proposal_max_ou)
     let applied: u64 = 0
+    let fee_pool: u64 = 0
     for i in 0..batch.len() {
-        let ok = try {
-            let _ = n.ledger.apply_tx(batch[i])?
-            true
-        } catch { LedgerError { .. } => false }
-        if ok {
+        let got_fee = try {
+            execute_tx_on_node(mut n, batch[i])?
+        } catch { LedgerError { .. } => 0 }
+        if got_fee > 0 {
             applied += 1
+            fee_pool += got_fee
         }
+    }
+    if fee_pool > 0 {
+        let _ = n.staking.distribute_epoch_rewards(mut n.ledger, fee_pool)
     }
     match n.data_dir {
         .Some(dir) => persist_epoch_durable(mut n.ledger, mut n.wal_records, dir, applied)?
@@ -133,6 +237,24 @@ pub fn LiteNode.handle_http(mut n: LiteNode, method: str, path: str, body: str) 
     }
     if method == "GET" && path == "/staking/validators" {
         return RpcResponse { status: 200, body: std.json.encode(n.staking.list_validators()) }
+    }
+    if method == "GET" && path == "/merkle-root" {
+        let root = std.enc.hex_32(merkle_state_root(n.ledger))
+        return RpcResponse { status: 200, body: "{\"merkle_root\":\"$root\",\"epoch_id\":${n.ledger.head_epoch}}" }
+    }
+    if method == "GET" && path.starts_with("/proof/account/") {
+        let addr = path[15..path.len()].clone()
+        match build_account_proof(n.ledger, addr) {
+            .Some(proof) => return RpcResponse { status: 200, body: std.json.encode(proof) }
+            .None => return RpcResponse { status: 404, body: "{\"error\":\"account_not_found\"}" }
+        }
+    }
+    if method == "GET" && path.starts_with("/program/") {
+        let addr = path[9..path.len()].clone()
+        match n.vm.programs.lookup(addr) {
+            .Some(prog) => return RpcResponse { status: 200, body: std.json.encode(prog) }
+            .None => return RpcResponse { status: 404, body: "{\"error\":\"program_not_found\"}" }
+        }
     }
     if method == "GET" && path == "/epoch/latest" {
         if n.ledger.epochs.len() == 0 {

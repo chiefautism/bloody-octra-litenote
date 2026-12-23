@@ -110,22 +110,20 @@ priv fn write_http_response(fd: std.os.Fd, resp: RpcResponse) needs { std.sys.Ne
     }
 }
 
-pub fn serve_http_once(mut node: LiteNode, listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+pub fn serve_http_once_shared(node_mu: std.sync.Mutex<LiteNode>, listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Stdio, std.sys.Fs } {
     let conn = std.sys.Net.accept(listener) catch {
         std.sys.IoError { .. } => return false
     }
     if read_http_request(conn) is .Some(req) {
-        let resp = if req.method == "POST" && req.path == "/epoch/produce" {
-            let summary = node.produce_epoch_durable() catch {
-                std.sys.IoError { .. } => {
-                    write_http_response(conn, RpcResponse { status: 500, body: "{\"error\":\"wal_persist_failed\"}" })
-                    std.sys.Net.close_quiet(move conn)
-                    return true
+        let resp = node_mu.with { mut node =>
+            if req.method == "POST" && req.path == "/epoch/produce" {
+                let summary = node.produce_epoch_durable() catch {
+                    std.sys.IoError { .. } => return RpcResponse { status: 500, body: "{\"error\":\"wal_persist_failed\"}" }
                 }
+                RpcResponse { status: 200, body: std.json.encode(summary) }
+            } else {
+                node.handle_http(req.method, req.path, req.body)
             }
-            RpcResponse { status: 200, body: std.json.encode(summary) }
-        } else {
-            node.handle_http(req.method, req.path, req.body)
         }
         write_http_response(conn, resp)
     }
@@ -133,20 +131,88 @@ pub fn serve_http_once(mut node: LiteNode, listener: std.os.Fd) -> bool needs { 
     true
 }
 
-pub fn serve_p2p_forever(listener: std.os.Fd, local_hello: HelloMessage) needs { std.sys.Net } {
+pub fn serve_p2p_swarm_forever(
+    node_mu: std.sync.Mutex<LiteNode>,
+    listener: std.os.Fd,
+    p2p_port: u16,
+    node_seed: [u8; 32],
+) needs { std.sys.Net } {
+    let responder_addr = address_from_seed(node_seed)
     while true {
         let conn = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => break
         }
-        let _ = p2p_handle_conn(move conn, local_hello)
+        defer { std.sys.Net.close_quiet(move conn) }
+        let _ = try {
+            let req = recv_frame_tcp(conn)?
+            if req.msg_type == MSG_HELLO {
+                let text = std.text.from_utf8(req.payload)?
+                let remote = std.json.decode<HelloMessage>(text)?
+                let ack = node_mu.with { mut node =>
+                    if remote.advertise.len() > 0 {
+                        node.peers.upsert(PeerRecord {
+                            endpoint: remote.advertise.clone()
+                            address: remote.node_addr.clone()
+                            last_seen_epoch: remote.head_epoch
+                            score: 100
+                        })
+                    }
+                    HelloMessage {
+                        chain_id: node.config.chain_id.clone()
+                        node_addr: responder_addr.clone()
+                        pubkey_b64: pubkey_b64_from_seed(node_seed)
+                        advertise: "127.0.0.1:$p2p_port"
+                        head_epoch: node.ledger.head_epoch
+                        proto_version: 4
+                    }
+                }
+                send_frame_tcp(conn, Frame { msg_type: MSG_HELLO_ACK, payload: std.bytes.of_str(std.json.encode(ack)) })?
+            } else if req.msg_type == MSG_PING {
+                send_frame_tcp(conn, Frame { msg_type: MSG_PONG, payload: req.payload })?
+            } else if req.msg_type == MSG_GET_PEERS {
+                let eps = node_mu.with { node => node.peers.endpoints() }
+                send_frame_tcp(conn, Frame { msg_type: MSG_PEERS, payload: encode_peers_list(eps) })?
+            } else if req.msg_type == MSG_QUERY_EPOCH_ROOT {
+                let q = decode_epoch_root_query(req.payload.view_of())?
+                let (head_ep, root) = node_mu.with { node => (node.ledger.head_epoch, node.ledger.state_root()) }
+                let resp = sign_epoch_root_response(EpochRootResponse {
+                    chain_id: q.chain_id.clone()
+                    epoch_id: q.epoch_id
+                    state_root: .Some(root)
+                    responder_addr: responder_addr.clone()
+                    responder_head_epoch: head_ep
+                    signature: [0u8; 64]
+                }, node_seed)
+                send_frame_tcp(conn, Frame { msg_type: MSG_EPOCH_ROOT_RESPONSE, payload: encode_epoch_root_response(resp) })?
+            } else if req.msg_type == MSG_TX_GOSSIP {
+                let tx_json = std.text.from_utf8(req.payload)?
+                let accepted = node_mu.with { mut node =>
+                    let ok = try {
+                        let tx = tx_from_json(tx_json)?
+                        let _ = node.submit_tx(move tx)?
+                        true
+                    } catch { TxError { .. } => false }
+                    ok
+                }
+                let ack_body = if accepted { "{\"accepted\":true}" } else { "{\"accepted\":false}" }
+                send_frame_tcp(conn, Frame { msg_type: MSG_PONG, payload: std.bytes.of_str(ack_body) })?
+            }
+            true
+        } catch {
+            FrameError { .. } => false
+            OceError { .. } => false
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+            std.json.Bad { .. } => false
+        }
     }
 }
 
 pub fn serve_node_concurrent(
-    mut node: LiteNode,
+    move node: LiteNode,
     http_port: u16,
     p2p_port: u16,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.sys.Random } fails { std.sys.IoError } {
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
     let http_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(http_port), opts)?
     defer { std.sys.Net.close_quiet(move http_listener) }
@@ -155,7 +221,7 @@ pub fn serve_node_concurrent(
     let b = std.bytes.Bytes.new()
     b.push_str(msg)
     if p2p_port > 0 {
-        b.push_str(" | P2P listening on 127.0.0.1:$p2p_port")
+        b.push_str(" | P2P swarm listening on 127.0.0.1:$p2p_port")
     }
     b.push_byte('\n')
     try {
@@ -164,25 +230,23 @@ pub fn serve_node_concurrent(
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout failed")
     }
 
+    let node_seed = std.crypto.ed25519_keygen() catch {
+        std.os.Errno { .. } => [42u8; 32]
+    }
+    let node_mu = std.sync.Mutex.new(move node)
+    defer { let _ = std.sync.Mutex.into_inner(move node_mu) }
+
     if p2p_port > 0 {
         let p2p_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(p2p_port), opts)?
         defer { std.sys.Net.close_quiet(move p2p_listener) }
-        let local_hello = HelloMessage {
-            chain_id: node.config.chain_id.clone()
-            node_addr: "octLiteNodeBlood"
-            pubkey_b64: ""
-            advertise: "127.0.0.1:$p2p_port"
-            head_epoch: node.ledger.head_epoch
-            proto_version: 4
-        }
         scope {
             let p2p_task = fork {
-                serve_p2p_forever(p2p_listener, local_hello)
+                serve_p2p_swarm_forever(node_mu, p2p_listener, p2p_port, node_seed)
             }
-            while serve_http_once(mut node, http_listener) {}
+            while serve_http_once_shared(node_mu, http_listener) {}
             std.tasks.Task.cancel(move p2p_task)
         }
     } else {
-        while serve_http_once(mut node, http_listener) {}
+        while serve_http_once_shared(node_mu, http_listener) {}
     }
 }

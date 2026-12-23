@@ -1,0 +1,148 @@
+// Binary SHA-256 Merkle tree and account inclusion proofs for light-client verification.
+
+@derive(std.Json, Eq, Show)
+pub struct ProofStep {
+    pub sibling_hex: str
+    pub is_right: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AccountProof {
+    pub address: str
+    pub balance: u64
+    pub nonce: u64
+    pub encrypted_balance: str
+    pub leaf_hex: str
+    pub root_hex: str
+    pub steps: Vec<ProofStep>
+}
+
+pub fn merkle_leaf_hash(acc: Account) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(acc.address)
+    w.put_u64(acc.balance)
+    w.put_u64(acc.nonce)
+    w.put_str(acc.encrypted_balance)
+    hash("octra:merkle_leaf:v1", w.as_bytes())
+}
+
+pub fn merkle_node_hash(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_hash32(left)
+    w.put_hash32(right)
+    hash("octra:merkle_node:v1", w.as_bytes())
+}
+
+priv fn sorted_account_keys(l: Ledger) -> Vec<str> {
+    let keys = l.accounts.keys_view()
+    let sorted: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        sorted.push(keys[i].clone())
+    }
+    sorted.sort()
+    sorted
+}
+
+pub fn merkle_state_root(l: Ledger) -> [u8; 32] {
+    let keys = sorted_account_keys(l)
+    if keys.len() == 0 {
+        return nil_hash()
+    }
+    let level: Vec<[u8; 32]> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        level.push(merkle_leaf_hash(l.get_account(keys[i])))
+    }
+    while level.len() > 1 {
+        let next: Vec<[u8; 32]> = Vec.with_capacity((level.len() + 1) / 2)
+        let i: u64 = 0
+        while i < level.len() {
+            let left = level[i]
+            let right = if i + 1 < level.len() { level[i + 1] } else { left }
+            next.push(merkle_node_hash(left, right))
+            i += 2
+        }
+        level = move next
+    }
+    level[0]
+}
+
+pub fn build_account_proof(l: Ledger, addr: str) -> Option<AccountProof> {
+    let keys = sorted_account_keys(l)
+    let target_idx: Option<u64> = .None
+    for i in 0..keys.len() {
+        if keys[i] == addr {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let idx = match target_idx {
+        .Some(i) => i
+        .None => return .None
+    }
+    let acc = l.get_account(addr)
+    let leaf = merkle_leaf_hash(acc)
+
+    let level: Vec<[u8; 32]> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        level.push(merkle_leaf_hash(l.get_account(keys[i])))
+    }
+    let steps: Vec<ProofStep> = []
+    let cur = idx
+    while level.len() > 1 {
+        let is_left = (cur % 2) == 0
+        let sib_idx = if is_left {
+            if cur + 1 < level.len() { cur + 1 } else { cur }
+        } else {
+            cur - 1
+        }
+        steps.push(ProofStep {
+            sibling_hex: std.enc.hex_32(level[sib_idx])
+            is_right: is_left
+        })
+        let next: Vec<[u8; 32]> = Vec.with_capacity((level.len() + 1) / 2)
+        let i: u64 = 0
+        while i < level.len() {
+            let left = level[i]
+            let right = if i + 1 < level.len() { level[i + 1] } else { left }
+            next.push(merkle_node_hash(left, right))
+            i += 2
+        }
+        level = move next
+        cur = cur / 2
+    }
+
+    .Some(AccountProof {
+        address: acc.address.clone()
+        balance: acc.balance
+        nonce: acc.nonce
+        encrypted_balance: acc.encrypted_balance.clone()
+        leaf_hex: std.enc.hex_32(leaf)
+        root_hex: std.enc.hex_32(level[0])
+        steps: move steps
+    })
+}
+
+pub fn verify_account_proof(proof: AccountProof, expected_root_hex: str) -> bool {
+    let acc = Account {
+        address: proof.address.clone()
+        balance: proof.balance
+        nonce: proof.nonce
+        encrypted_balance: proof.encrypted_balance.clone()
+    }
+    let cur = merkle_leaf_hash(acc)
+    if std.enc.hex_32(cur) != proof.leaf_hex {
+        return false
+    }
+    for i in 0..proof.steps.len() {
+        let step = proof.steps[i]
+        let sib = hash32_from_hex(step.sibling_hex) catch {
+            std.Malformed { .. } => return false
+        }
+        if step.is_right {
+            cur = merkle_node_hash(cur, sib)
+        } else {
+            cur = merkle_node_hash(sib, cur)
+        }
+    }
+    std.enc.hex_32(cur) == expected_root_hex && proof.root_hex == expected_root_hex
+}

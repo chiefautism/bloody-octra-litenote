@@ -214,7 +214,7 @@ priv fn cmd_serve(
     cfg_path: Option<str>,
     data_dir: Option<str>,
     p2p_port: u16,
-) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.tasks.Tasks, std.sys.Random } {
     let cfg = match cfg_path {
         .Some(p) => load_network_env(p) catch {
             std.sys.IoError { .. } => {
@@ -236,7 +236,7 @@ priv fn cmd_serve(
         }
         .None => LiteNode.new(move cfg)
     }
-    serve_node_concurrent(mut node, http_port, p2p_port) catch {
+    serve_node_concurrent(move node, http_port, p2p_port) catch {
         std.sys.IoError { .. } => {
             write_line("error: failed to bind server ports")
             return 1u8

@@ -1,0 +1,29 @@
+// Tests for Merkle state root and account inclusion proofs.
+
+test "merkle account proof verifies valid state and rejects tampered balance" {
+    let l = Ledger.new()
+    l.credit("octAlice", 1000)
+    l.credit("octBob", 2500)
+    l.credit("octCarol", 5000)
+    l.credit("octDave", 7500)
+    l.credit("octEve", 9999)
+
+    let root_hex = std.enc.hex_32(merkle_state_root(l))
+    let proof = match build_account_proof(l, "octCarol") {
+        .Some(p) => p
+        .None => { assert false; return }
+    }
+    assert verify_account_proof(proof, root_hex)
+
+    // Tampering with balance must fail proof verification
+    let bad = AccountProof {
+        address: proof.address.clone()
+        balance: 5001
+        nonce: proof.nonce
+        encrypted_balance: proof.encrypted_balance.clone()
+        leaf_hex: proof.leaf_hex.clone()
+        root_hex: proof.root_hex.clone()
+        steps: []
+    }
+    assert !verify_account_proof(bad, root_hex)
+}

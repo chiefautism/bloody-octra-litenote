@@ -1,0 +1,20 @@
+// Tests for ProgramVm deploy, exec, state slots, and gas metering.
+
+test "program vm deploy, exec set/inc/get, and out-of-gas enforcement" {
+    let vm = ProgramVm.new()
+    let rec = vm.deploy("octAlice", 1, "counter_v1_wasm_bytecode")?
+    assert is_valid_address(rec.address)
+
+    let r1 = vm.exec(rec.address, "set count 10; inc count 5; get count", 1000)?
+    assert r1.ok
+    assert r1.output == "15"
+    assert r1.gas_used == 500
+    assert vm.get_slot(rec.address, "count") == .Some("15")
+
+    // Exceeding gas limit fails cleanly
+    let oog = try {
+        let _ = vm.exec(rec.address, "set a 1; set b 2; set c 3", 300)?
+        false
+    } catch { VmError { .. } => true }
+    assert oog
+}

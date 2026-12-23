@@ -89,3 +89,78 @@ test "send-tx over POST /send-tx JSON endpoint" {
     assert prod.status == 200
     assert node.ledger.get_account(bob).balance == 10000
 }
+
+test "end-to-end validator bond, program deploy/exec, fee rewards, and merkle proof rpc" {
+    let cfg = default_config()
+    let node = LiteNode.new(move cfg)
+    let alice_seed = test_seed(21u8)
+    let alice = address_from_seed(alice_seed)
+    node.ledger.credit(alice, 5000000)
+
+    // 1. Bond validator via signed ValidatorBond tx
+    let bond_tx = sign_tx(Transaction {
+        from: alice.clone()
+        to_: alice.clone()
+        amount: "1000000"
+        nonce: 1
+        ou: "5000"
+        timestamp_json: "1700000000.0"
+        signature: ""
+        public_key: .None
+        message: .None
+        op_type: .ValidatorBond
+        encrypted_data: .None
+    }, alice_seed)?
+    let _ = node.submit_tx(move bond_tx)?
+    let _ = node.produce_epoch()
+    let st_resp = node.handle_http("GET", "/staking/validators", "")
+    assert st_resp.status == 200 && st_resp.body.contains(alice)
+
+    // 2. Deploy a program via signed ProgramDeploy tx
+    let code = "octra_counter_v1"
+    let code_hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(code).view_of()))
+    let expected_prog = derive_program_address(alice, 2, code_hash)
+    let deploy_tx = sign_tx(Transaction {
+        from: alice.clone()
+        to_: alice.clone()
+        amount: "0"
+        nonce: 2
+        ou: "201000"
+        timestamp_json: "1700000001.0"
+        signature: ""
+        public_key: .None
+        message: .None
+        op_type: .ProgramDeploy
+        encrypted_data: .Some(code)
+    }, alice_seed)?
+    let _ = node.submit_tx(move deploy_tx)?
+    let _ = node.produce_epoch()
+
+    let prog_resp = node.handle_http("GET", "/program/$expected_prog", "")
+    assert prog_resp.status == 200 && prog_resp.body.contains(code_hash)
+
+    // 3. Execute program via signed ProgramExec tx
+    let exec_tx = sign_tx(Transaction {
+        from: alice.clone()
+        to_: expected_prog.clone()
+        amount: "0"
+        nonce: 3
+        ou: "2000"
+        timestamp_json: "1700000002.0"
+        signature: ""
+        public_key: .None
+        message: .Some("set hits 1; inc hits 41")
+        op_type: .ProgramExec
+        encrypted_data: .None
+    }, alice_seed)?
+    let _ = node.submit_tx(move exec_tx)?
+    let _ = node.produce_epoch()
+    assert node.vm.get_slot(expected_prog, "hits") == .Some("42")
+
+    // 4. Verify Merkle account inclusion proof via HTTP RPC
+    let root_hex = std.enc.hex_32(merkle_state_root(node.ledger))
+    let proof_resp = node.handle_http("GET", "/proof/account/$alice", "")
+    assert proof_resp.status == 200
+    let proof = std.json.decode<AccountProof>(proof_resp.body)?
+    assert verify_account_proof(proof, root_hex)
+}
