@@ -1,0 +1,91 @@
+// End-to-end tests for octra_node: signed tx submission, mempool priority, epoch production, HTTP RPC.
+
+priv fn test_seed(offset: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = offset + i.to_u8()
+    }
+    s
+}
+
+test "end-to-end lite node tx submission, epoch production, and rpc queries" {
+    let cfg = default_config()
+    let node = LiteNode.new(move cfg)
+
+    let alice_seed = test_seed(1u8)
+    let bob_seed = test_seed(50u8)
+    let alice = address_from_seed(alice_seed)
+    let bob = address_from_seed(bob_seed)
+
+    node.ledger.credit(alice, 1000000)
+
+    let raw_tx = Transaction {
+        from: alice.clone()
+        to_: bob.clone()
+        amount: "42000"
+        nonce: 1
+        ou: "6000"
+        timestamp_json: "1700000000.0"
+        signature: ""
+        public_key: .None
+        message: .None
+        op_type: .Standard
+        encrypted_data: .None
+    }
+    let signed = sign_tx(raw_tx, alice_seed)?
+    let h = node.submit_tx(move signed)?
+    assert node.mempool.len() == 1
+
+    let health = node.handle_http("GET", "/health", "")
+    assert health.status == 200
+
+    let prod = node.handle_http("POST", "/epoch/produce", "")
+    assert prod.status == 200
+    assert node.mempool.len() == 0
+    assert node.ledger.head_epoch == 1
+    assert node.ledger.get_account(bob).balance == 42000
+    assert node.ledger.get_account(alice).balance == 952000
+
+    let tx_resp = node.handle_http("GET", "/tx/$h", "")
+    assert tx_resp.status == 200
+    assert tx_resp.body.contains("confirmed")
+
+    let bal_resp = node.handle_http("GET", "/balance/$bob", "")
+    assert bal_resp.status == 200
+    assert bal_resp.body.contains("42000")
+}
+
+test "send-tx over POST /send-tx JSON endpoint" {
+    let cfg = default_config()
+    let node = LiteNode.new(move cfg)
+    let alice_seed = test_seed(11u8)
+    let bob_seed = test_seed(77u8)
+    let alice = address_from_seed(alice_seed)
+    let bob = address_from_seed(bob_seed)
+
+    let faucet = node.handle_http("POST", "/faucet/$alice/500000", "")
+    assert faucet.status == 200
+
+    let signed = sign_tx(Transaction {
+        from: alice.clone()
+        to_: bob.clone()
+        amount: "10000"
+        nonce: 1
+        ou: "2000"
+        timestamp_json: "1700000000.0"
+        signature: ""
+        public_key: .None
+        message: .None
+        op_type: .Standard
+        encrypted_data: .None
+    }, alice_seed)?
+    let wire_json = tx_to_json(signed)
+
+    let resp = node.handle_http("POST", "/send-tx", wire_json)
+    assert resp.status == 200
+    assert resp.body.contains("queued")
+
+    let prod = node.handle_http("POST", "/epoch/produce", "")
+    assert prod.status == 200
+    assert node.ledger.get_account(bob).balance == 10000
+}

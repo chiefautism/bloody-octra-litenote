@@ -1,0 +1,112 @@
+// Network configuration parser for Octra config/network.env.
+
+pub struct ValidatorEntry {
+    pub address: str
+    pub pubkey_b64: str
+}
+
+pub struct NetworkConfig {
+    pub chain_id: str
+    pub release_profile: str
+    pub checkpoint_epoch: u64
+    pub checkpoint_state_root: str
+    pub checkpoint_txid_hi: u64
+    pub consensus_config_hash: str
+    pub proposal_max_bytes: u64
+    pub proposal_max_ou: u64
+    pub proposal_max_txs: u64
+    pub propose_timeout_ms: u64
+    pub timeout_base_ms: u64
+    pub timeout_round_ms: u64
+    pub stealth_min_ou: u64
+    pub validators: Vec<ValidatorEntry>
+    pub bootstrap_peers: Vec<str>
+    pub state_sync_sources: Vec<str>
+}
+
+pub fn default_config() -> NetworkConfig {
+    NetworkConfig {
+        chain_id: "octra-devnet-9871-cluster"
+        release_profile: "devnet_full_v1"
+        checkpoint_epoch: 0
+        checkpoint_state_root: ""
+        checkpoint_txid_hi: 0
+        consensus_config_hash: ""
+        proposal_max_bytes: 5000000
+        proposal_max_ou: 10000000000
+        proposal_max_txs: 1000
+        propose_timeout_ms: 15000
+        timeout_base_ms: 5000
+        timeout_round_ms: 2000
+        stealth_min_ou: 5000
+        validators: []
+        bootstrap_peers: []
+        state_sync_sources: []
+    }
+}
+
+priv fn parse_validators(raw: str) -> Vec<ValidatorEntry> {
+    let out: Vec<ValidatorEntry> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.len() == 0 {
+            continue
+        }
+        let colon = item.find(":") catch { NotFound { .. } => continue }
+        let addr = item[0..colon].clone()
+        let pk = item[colon + 1..item.len()].clone()
+        if addr.len() > 0 && pk.len() > 0 {
+            out.push(ValidatorEntry { address: addr, pubkey_b64: pk })
+        }
+    }
+    out
+}
+
+priv fn parse_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.len() > 0 {
+            out.push(item)
+        }
+    }
+    out
+}
+
+pub fn parse_network_env(content: str) -> NetworkConfig {
+    let cfg = default_config()
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        let eq = line.find("=") catch { NotFound { .. } => continue }
+        let key = line[0..eq].trim()
+        let val = line[eq + 1..line.len()].trim()
+        if key == "OCTRA_CHAIN_ID" { cfg.chain_id = val }
+        else if key == "OCTRA_BFT_RELEASE_PROFILE" { cfg.release_profile = val }
+        else if key == "OCTRA_CHECKPOINT_EPOCH" { cfg.checkpoint_epoch = std.num.parse_u64(val) ?? cfg.checkpoint_epoch }
+        else if key == "OCTRA_CHECKPOINT_STATE_ROOT" { cfg.checkpoint_state_root = val }
+        else if key == "OCTRA_CHECKPOINT_TXID_HI" { cfg.checkpoint_txid_hi = std.num.parse_u64(val) ?? cfg.checkpoint_txid_hi }
+        else if key == "OCTRA_CONSENSUS_CONFIG_HASH" { cfg.consensus_config_hash = val }
+        else if key == "OCTRA_BFT_PROPOSAL_MAX_BYTES" { cfg.proposal_max_bytes = std.num.parse_u64(val) ?? cfg.proposal_max_bytes }
+        else if key == "OCTRA_BFT_PROPOSAL_MAX_OU" { cfg.proposal_max_ou = std.num.parse_u64(val) ?? cfg.proposal_max_ou }
+        else if key == "OCTRA_BFT_PROPOSAL_MAX_TXS" { cfg.proposal_max_txs = std.num.parse_u64(val) ?? cfg.proposal_max_txs }
+        else if key == "OCTRA_BFT_PROPOSE_TIMEOUT_MS" { cfg.propose_timeout_ms = std.num.parse_u64(val) ?? cfg.propose_timeout_ms }
+        else if key == "OCTRA_BFT_TIMEOUT_BASE_MS" { cfg.timeout_base_ms = std.num.parse_u64(val) ?? cfg.timeout_base_ms }
+        else if key == "OCTRA_BFT_TIMEOUT_ROUND_MS" { cfg.timeout_round_ms = std.num.parse_u64(val) ?? cfg.timeout_round_ms }
+        else if key == "OCTRA_STEALTH_MIN_OU" { cfg.stealth_min_ou = std.num.parse_u64(val) ?? cfg.stealth_min_ou }
+        else if key == "OCTRA_VALIDATORS" { cfg.validators = parse_validators(val) }
+        else if key == "OCTRA_BOOTSTRAP_PEERS" { cfg.bootstrap_peers = parse_csv(val) }
+        else if key == "OCTRA_STATE_SYNC_SOURCES" { cfg.state_sync_sources = parse_csv(val) }
+    }
+    cfg
+}
+
+pub fn load_network_env(path: str) -> NetworkConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_network_env(text)
+}

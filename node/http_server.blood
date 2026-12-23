@@ -1,0 +1,188 @@
+// Live HTTP/1.1 JSON RPC server over std.sys.Net.
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+priv fn parse_content_length(headers: str) -> u64 {
+    let lines = headers.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let colon = line.find(":") catch { NotFound { .. } => continue }
+            let val = line[colon + 1..line.len()].trim()
+            return std.num.parse_u64(val) ?? 0
+        }
+    }
+    0
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: Option<u64> = .None
+    let max_hdr: u64 = 65536
+
+    while buf.len() < max_hdr {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0 {
+            break
+        }
+        let s = buf.to_str() catch { std.Malformed { .. } => return .None }
+        let found = s.find("\r\n\r\n") catch { NotFound { .. } => 0 }
+        if s.contains("\r\n\r\n") {
+            hdr_end = .Some(found)
+            break
+        }
+    }
+
+    let end_idx = match hdr_end {
+        .Some(idx) => idx
+        .None => return .None
+    }
+    let body_start = end_idx + 4
+    let raw_str = buf.to_str() catch { std.Malformed { .. } => return .None }
+    let header_block = raw_str[0..end_idx].clone()
+    let content_len = parse_content_length(header_block)
+    if content_len > 1048576 {
+        return .None
+    }
+
+    while buf.len() < body_start + content_len {
+        let want = (body_start + content_len) - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, want) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0 {
+            break
+        }
+    }
+
+    let full = buf.to_str() catch { std.Malformed { .. } => return .None }
+    let first_nl = header_block.find("\r\n") catch { NotFound { .. } => header_block.len() }
+    let req_line = header_block[0..first_nl].trim()
+    let parts = req_line.split(" ")
+    if parts.len() < 2 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let path = parts[1].clone()
+    let body = if full.len() > body_start {
+        let end_body = if body_start + content_len <= full.len() {
+            body_start + content_len
+        } else {
+            full.len()
+        }
+        full[body_start..end_body].clone()
+    } else {
+        ""
+    }
+    .Some(HttpRequest { method, path, body })
+}
+
+priv fn status_reason(code: u64) -> str {
+    if code == 200 { return "OK" }
+    if code == 400 { return "Bad Request" }
+    if code == 404 { return "Not Found" }
+    if code == 500 { return "Internal Server Error" }
+    "OK"
+}
+
+priv fn write_http_response(fd: std.os.Fd, resp: RpcResponse) needs { std.sys.Net, std.sys.Stdio } {
+    let body_bytes = std.bytes.of_str(resp.body)
+    let reason = status_reason(resp.status)
+    let out = std.bytes.Bytes.with_capacity(128 + body_bytes.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status)
+    out.push_str(" ")
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body_bytes.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body_bytes.view_of())
+    try {
+        std.sys.Net.send(fd, out.view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("http send failed")
+    }
+}
+
+pub fn serve_http_once(mut node: LiteNode, listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    let conn = std.sys.Net.accept(listener) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if read_http_request(conn) is .Some(req) {
+        let resp = if req.method == "POST" && req.path == "/epoch/produce" {
+            let summary = node.produce_epoch_durable() catch {
+                std.sys.IoError { .. } => {
+                    write_http_response(conn, RpcResponse { status: 500, body: "{\"error\":\"wal_persist_failed\"}" })
+                    std.sys.Net.close_quiet(move conn)
+                    return true
+                }
+            }
+            RpcResponse { status: 200, body: std.json.encode(summary) }
+        } else {
+            node.handle_http(req.method, req.path, req.body)
+        }
+        write_http_response(conn, resp)
+    }
+    std.sys.Net.close_quiet(move conn)
+    true
+}
+
+pub fn serve_p2p_forever(listener: std.os.Fd, local_hello: HelloMessage) needs { std.sys.Net } {
+    while true {
+        let conn = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => break
+        }
+        let _ = p2p_handle_conn(move conn, local_hello)
+    }
+}
+
+pub fn serve_node_concurrent(
+    mut node: LiteNode,
+    http_port: u16,
+    p2p_port: u16,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let http_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(http_port), opts)?
+    defer { std.sys.Net.close_quiet(move http_listener) }
+
+    let msg = "octra_node HTTP RPC listening on http://127.0.0.1:$http_port"
+    let b = std.bytes.Bytes.new()
+    b.push_str(msg)
+    if p2p_port > 0 {
+        b.push_str(" | P2P listening on 127.0.0.1:$p2p_port")
+    }
+    b.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout failed")
+    }
+
+    if p2p_port > 0 {
+        let p2p_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(p2p_port), opts)?
+        defer { std.sys.Net.close_quiet(move p2p_listener) }
+        let local_hello = HelloMessage {
+            chain_id: node.config.chain_id.clone()
+            node_addr: "octLiteNodeBlood"
+            pubkey_b64: ""
+            advertise: "127.0.0.1:$p2p_port"
+            head_epoch: node.ledger.head_epoch
+            proto_version: 4
+        }
+        scope {
+            let p2p_task = fork {
+                serve_p2p_forever(p2p_listener, local_hello)
+            }
+            while serve_http_once(mut node, http_listener) {}
+            std.tasks.Task.cancel(move p2p_task)
+        }
+    } else {
+        while serve_http_once(mut node, http_listener) {}
+    }
+}

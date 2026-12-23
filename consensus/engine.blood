@@ -1,0 +1,166 @@
+// BFT consensus round engine (Propose -> Prevote -> Precommit -> Committed).
+
+@derive(Copy, Eq, Show)
+pub enum RoundStep {
+    Propose
+    Prevote
+    Precommit
+    Committed
+}
+
+pub struct ConsensusEngine {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub round: u32
+    pub step: RoundStep
+    pub policy: QuorumPolicy
+    pub validator_set: ValidatorSet
+    pub proposal: Option<EpochHeader>
+    pub proposal_hash: Option<[u8; 32]>
+    pub prevotes: Vec<Vote>
+    pub precommits: Vec<Vote>
+}
+
+pub fn ConsensusEngine.new(
+    chain_id: str,
+    epoch_id: u64,
+    policy: QuorumPolicy,
+    move validator_set: ValidatorSet,
+) -> ConsensusEngine {
+    ConsensusEngine {
+        chain_id: chain_id.clone()
+        epoch_id
+        round: 0
+        step: .Propose
+        policy
+        validator_set
+        proposal: .None
+        proposal_hash: .None
+        prevotes: []
+        precommits: []
+    }
+}
+
+pub fn ConsensusEngine.on_proposal(mut eng: ConsensusEngine, move header: EpochHeader) -> bool {
+    if header.chain_id != eng.chain_id || header.epoch_id != eng.epoch_id {
+        return false
+    }
+    if !eng.validator_set.is_validator(header.creator_addr) {
+        return false
+    }
+    let pid = proposal_id(header)
+    eng.proposal = .Some(move header)
+    eng.proposal_hash = .Some(pid)
+    if eng.step == .Propose {
+        eng.step = .Prevote
+    }
+    true
+}
+
+priv fn has_voter(votes: Vec<Vote>, addr: str) -> bool {
+    for i in 0..votes.len() {
+        if votes[i].validator == addr {
+            return true
+        }
+    }
+    false
+}
+
+priv fn signers_of(votes: Vec<Vote>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(votes.len())
+    for i in 0..votes.len() {
+        out.push(votes[i].validator.clone())
+    }
+    out
+}
+
+pub fn ConsensusEngine.on_vote(mut eng: ConsensusEngine, move v: Vote) -> bool {
+    if v.chain_id != eng.chain_id || v.epoch_id != eng.epoch_id || v.round != eng.round {
+        return false
+    }
+    if !verify_vote_sig(eng.validator_set, v) {
+        return false
+    }
+    match v.vote_type {
+        .Prevote => {
+            if has_voter(eng.prevotes, v.validator) {
+                return false
+            }
+            eng.prevotes.push(move v)
+            if eng.step == .Prevote
+                && has_quorum(eng.policy, eng.epoch_id, eng.validator_set, signers_of(eng.prevotes)) {
+                eng.step = .Precommit
+            }
+            true
+        }
+        .Precommit => {
+            if has_voter(eng.precommits, v.validator) {
+                return false
+            }
+            eng.precommits.push(move v)
+            if eng.step == .Precommit
+                && has_quorum(eng.policy, eng.epoch_id, eng.validator_set, signers_of(eng.precommits)) {
+                eng.step = .Committed
+            }
+            true
+        }
+    }
+}
+
+pub fn ConsensusEngine.on_timeout(mut eng: ConsensusEngine) {
+    if eng.step != .Committed {
+        eng.round += 1
+        eng.step = .Propose
+        eng.proposal = .None
+        eng.proposal_hash = .None
+        eng.prevotes.clear()
+        eng.precommits.clear()
+    }
+}
+
+pub fn ConsensusEngine.build_certificate(eng: ConsensusEngine) -> Option<CommitCertificate> {
+    if eng.step != .Committed {
+        return .None
+    }
+    let header = match eng.proposal {
+        .Some(h) => EpochHeader {
+            proto_version: h.proto_version
+            chain_id: h.chain_id.clone()
+            epoch_id: h.epoch_id
+            prev_state_root: h.prev_state_root
+            tx_list_hash: h.tx_list_hash
+            receipt_root: h.receipt_root
+            proposed_state_root: h.proposed_state_root
+            parent_commit_hash: h.parent_commit_hash
+            creator_addr: h.creator_addr.clone()
+            txid_hi: h.txid_hi
+            ts_bits: h.ts_bits
+        }
+        .None => return .None
+    }
+    let pid = match eng.proposal_hash {
+        .Some(p) => p
+        .None => return .None
+    }
+    let pcs: Vec<Vote> = Vec.with_capacity(eng.precommits.len())
+    for i in 0..eng.precommits.len() {
+        let v = eng.precommits[i]
+        pcs.push(Vote {
+            chain_id: v.chain_id.clone()
+            epoch_id: v.epoch_id
+            round: v.round
+            vote_type: v.vote_type
+            proposal_id: v.proposal_id
+            validator: v.validator.clone()
+            signature: v.signature
+        })
+    }
+    .Some(CommitCertificate {
+        chain_id: eng.chain_id.clone()
+        epoch_id: eng.epoch_id
+        commit_round: eng.round
+        proposal_id: pid
+        header: move header
+        precommits: move pcs
+    })
+}

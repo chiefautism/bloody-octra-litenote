@@ -1,0 +1,162 @@
+// Golden vector tests for octra_core matching octra-labs/lite_node/test/vectors/tx_hash.json
+// and real validator keys from config/network.env.
+
+test "base58 roundtrip" {
+    let data = std.bytes.of_str("octra-network-blood")
+    let enc = encode(data.view_of())
+    let dec = decode(enc)?
+    assert dec.len() == data.len()
+    for i in 0..data.len() {
+        assert dec[i] == data[i]
+    }
+}
+
+test "real devnet validator addresses match pubkeys" {
+    // From octra-labs/lite_node/config/network.env
+    assert is_valid_address("oct6wMiXWiH5SKkfpXC9RvGEBTyPPMN9NgQxVWPDwjhmtcZ")
+    assert verify_address_pubkey(
+        "oct6wMiXWiH5SKkfpXC9RvGEBTyPPMN9NgQxVWPDwjhmtcZ",
+        "JelwQefvI87auUsGN9ZC+U7xJQa5z7Q0jrETO6yawqU=",
+    )
+    assert verify_address_pubkey(
+        "oct5XyDPVw62ZLrUntQhfVzYSgc76EcXxHrRNkA5EJMuyd8",
+        "sJbxnFwhEEjeHuV65H1yNGOqApS7aJSqXkWg0RoI4TM=",
+    )
+    assert !verify_address_pubkey(
+        "oct6wMiXWiH5SKkfpXC9RvGEBTyPPMN9NgQxVWPDwjhmtcZ",
+        "sJbxnFwhEEjeHuV65H1yNGOqApS7aJSqXkWg0RoI4TM=",
+    )
+}
+
+test "golden vector tx_hash plain and decimal_padding" {
+    let tx = Transaction {
+        from: "octAlice"
+        to_: "octBob"
+        amount: "0007"
+        nonce: 1
+        ou: "001000"
+        timestamp_json: "1700000000.0"
+        signature: "signed"
+        public_key: .None
+        message: .None
+        op_type: .Standard
+        encrypted_data: .None
+    }
+    let signing = serialize_for_signing(tx)?
+    assert signing == "{\"from\":\"octAlice\",\"to_\":\"octBob\",\"amount\":\"7\",\"nonce\":1,\"ou\":\"1000\",\"timestamp\":1700000000.0,\"op_type\":\"standard\"}"
+    let h = tx_hash(tx)?
+    assert h == "38c72777520e81828797d17ae76f2c593fb738719dd6206bba479204b7240e10"
+}
+
+test "golden vector tx_hash stealth" {
+    let tx = Transaction {
+        from: "octAlice"
+        to_: "octBob"
+        amount: "0"
+        nonce: 2
+        ou: "1000"
+        timestamp_json: "1700000000.1234567"
+        signature: "c2ln"
+        public_key: .Some("cGs=")
+        message: .Some("{\"proof\":\"AA==\"}")
+        op_type: .StealthOp
+        encrypted_data: .Some("cipher")
+    }
+    let signing = serialize_for_signing(tx)?
+    assert signing == "{\"from\":\"octAlice\",\"to_\":\"octBob\",\"amount\":\"0\",\"nonce\":2,\"ou\":\"1000\",\"timestamp\":1700000000.1234567,\"op_type\":\"stealth\",\"encrypted_data\":\"cipher\",\"message\":\"{\\\"proof\\\":\\\"AA==\\\"}\"}"
+    let h = tx_hash(tx)?
+    assert h == "5b6c8a6342a6714e9c859c0f50985b29d7155b653a56d16e2ee0c64a88493896"
+}
+
+test "golden vector tx_hash large_time with quotes and slash" {
+    let tx = Transaction {
+        from: "octAlice"
+        to_: "octBob"
+        amount: "1"
+        nonce: 4
+        ou: "1000"
+        timestamp_json: "1.2345678901234567e+20"
+        signature: "quote\"slash\\"
+        public_key: .None
+        message: .None
+        op_type: .Standard
+        encrypted_data: .None
+    }
+    let h = tx_hash(tx)?
+    assert h == "5cad6c0f5967f71fa0b4749d6faceee9ff5cd98cf9a5d016403300faf62daa99"
+}
+
+test "ed25519 sign and envelope check" {
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        seed[i] = (i + 1).to_u8()
+    }
+    let sender = address_from_seed(seed)
+    assert is_valid_address(sender)
+    let tx = Transaction {
+        from: sender.clone()
+        to_: "oct6wMiXWiH5SKkfpXC9RvGEBTyPPMN9NgQxVWPDwjhmtcZ"
+        amount: "1000000"
+        nonce: 1
+        ou: "5000"
+        timestamp_json: "1700000000.0"
+        signature: ""
+        public_key: .None
+        message: .None
+        op_type: .Standard
+        encrypted_data: .None
+    }
+    let signed = sign_tx(tx, seed)?
+    check_envelope(signed)?
+    assert priority_of(signed) == .High
+}
+
+test "parse network env" {
+    let sample = """
+OCTRA_CHAIN_ID=octra-devnet-9871-cluster
+OCTRA_CHECKPOINT_EPOCH=1278039
+OCTRA_VALIDATORS=oct6wMiXWiH5SKkfpXC9RvGEBTyPPMN9NgQxVWPDwjhmtcZ:JelwQefvI87auUsGN9ZC+U7xJQa5z7Q0jrETO6yawqU=
+OCTRA_BOOTSTRAP_PEERS=178.63.189.154:19000,178.105.215.103:19000
+"""
+    let cfg = parse_network_env(sample)
+    assert cfg.chain_id == "octra-devnet-9871-cluster"
+    assert cfg.checkpoint_epoch == 1278039
+    assert cfg.validators.len() == 1
+    assert cfg.bootstrap_peers.len() == 2
+}
+
+test "golden vector sealed_digest plain and colon_left" {
+    // From octra-labs/lite_node/test/vectors/sealed_digest.json
+    let pt = std.bytes.of_str("document")
+    assert sealed_plaintext_digest(pt.view_of()) == "43cc23fa52b87b4cc1d02b5b114154151d6adddb17c9fddc06b027fa99e24008"
+
+    let salt_plain = sealed_salt_bytes("circle", "key", true)
+    assert std.enc.hex_str(salt_plain.view_of()) == "5b226f637472613a636972636c653a7365616c65645f646967657374222c22636972636c65222c226b6579225d"
+
+    let d_plain = sealed_digest("circle", "key", "secret", pt.view_of())
+    assert d_plain == "1683a8e481069ebb70b58784a6007aa45f63260c71561a7c9d9d533857bef692"
+
+    let d_colon = sealed_digest("a:b", "c", "secret", pt.view_of())
+    assert d_colon == "cb1c3b3ed6a791fa6dbe25602700b8de7b27d29066279d0af2693b1de45dc06e"
+
+    assert sealed_matches_digest("circle", "key", "secret", d_plain, pt.view_of())
+}
+
+test "tx wire json roundtrip" {
+    let tx = Transaction {
+        from: "octAlice"
+        to_: "octBob"
+        amount: "7"
+        nonce: 1
+        ou: "1000"
+        timestamp_json: "1700000000.0"
+        signature: "signed"
+        public_key: .None
+        message: .None
+        op_type: .Standard
+        encrypted_data: .None
+    }
+    let json = tx_to_json(tx)
+    let tx2 = tx_from_json(json)?
+    assert tx_hash(tx2)? == "38c72777520e81828797d17ae76f2c593fb738719dd6206bba479204b7240e10"
+}

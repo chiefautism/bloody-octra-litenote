@@ -1,0 +1,74 @@
+// Octra address derivation and validation matching lib/core/crypto.ml.
+
+pub struct AddressError {
+    pub msg: str
+}
+
+pub fn is_valid_address(addr: str) -> bool {
+    if !addr.starts_with("oct") || addr.len() != 47 {
+        return false
+    }
+    for i in 3..addr.len() {
+        if !is_base58_char(addr.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn address_from_pubkey_bytes(pub_raw: [u8]) -> str {
+    let digest = std.crypto.sha256(pub_raw)
+    let raw: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32u64 {
+        raw.push(digest[i])
+    }
+    let b58 = encode(raw.view_of())
+    let out = "oct"
+    if b58.len() < 44 {
+        let pad = 44 - b58.len()
+        for _ in 0..pad {
+            out.push("1")
+        }
+    }
+    out.push(b58)
+    out
+}
+
+pub fn address_from_pubkey(pub_b64: str) -> str {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(pub_b64).view_of(), .Standard) catch {
+        std.Malformed { .. } => return ""
+    }
+    address_from_pubkey_bytes(raw.view_of())
+}
+
+pub fn verify_address_pubkey(addr: str, pub_b64: str) -> bool {
+    let expected = address_from_pubkey(pub_b64)
+    expected.len() > 0 && addr == expected
+}
+
+pub fn pubkey_b64_from_seed(seed: [u8; 32]) -> str {
+    let pk = std.crypto.ed25519_public(seed)
+    let v: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32u64 {
+        v.push(pk[i])
+    }
+    std.enc.base64_str(v.view_of(), .Standard)
+}
+
+pub fn address_from_seed(seed: [u8; 32]) -> str {
+    address_from_pubkey(pubkey_b64_from_seed(seed))
+}
+
+pub fn verify_privkey_for_address(addr: str, priv_b64: str) -> bool {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(priv_b64).view_of(), .Standard) catch {
+        std.Malformed { .. } => return false
+    }
+    if raw.len() != 32 {
+        return false
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        seed[i] = raw[i]
+    }
+    address_from_seed(seed) == addr
+}

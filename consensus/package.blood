@@ -1,0 +1,7 @@
+Package {
+    name: "octra_consensus"
+    deps: [
+        Dep { name: "octra_core" }
+        Dep { name: "octra_net" }
+    ]
+}

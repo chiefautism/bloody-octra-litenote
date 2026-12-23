@@ -1,0 +1,106 @@
+// Consensus protocol types matching lib/consensus/c_types.ml.
+
+pub const PROTO_VERSION_LEGACY: u16 = 3
+pub const PROTO_VERSION_CURRENT: u16 = 4
+
+@derive(Copy, Eq, Show)
+pub enum VoteType {
+    Prevote
+    Precommit
+}
+
+pub fn vote_type_to_u8(vt: VoteType) -> u8 {
+    match vt {
+        .Prevote => 1u8
+        .Precommit => 2u8
+    }
+}
+
+pub struct EpochHeader {
+    pub proto_version: u16
+    pub chain_id: str
+    pub epoch_id: u64
+    pub prev_state_root: [u8; 32]
+    pub tx_list_hash: [u8; 32]
+    pub receipt_root: [u8; 32]
+    pub proposed_state_root: [u8; 32]
+    pub parent_commit_hash: [u8; 32]
+    pub creator_addr: str
+    pub txid_hi: u64
+    pub ts_bits: u64
+}
+
+pub struct Vote {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub round: u32
+    pub vote_type: VoteType
+    pub proposal_id: [u8; 32]
+    pub validator: str
+    pub signature: [u8; 64]
+}
+
+pub struct Propose {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub round: u32
+    pub valid_round: Option<u32>
+    pub header: EpochHeader
+    pub signature: [u8; 64]
+}
+
+pub struct CommitCertificate {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub commit_round: u32
+    pub proposal_id: [u8; 32]
+    pub header: EpochHeader
+    pub precommits: Vec<Vote>
+}
+
+pub struct ValidatorInfo {
+    pub address: str
+    pub pubkey: [u8; 32]
+    pub stake: u64
+}
+
+pub struct ValidatorSet {
+    pub validators: Vec<ValidatorInfo>
+}
+
+pub fn ValidatorSet.new(move validators: Vec<ValidatorInfo>) -> ValidatorSet {
+    ValidatorSet { validators }
+}
+
+pub fn ValidatorSet.find(vs: ValidatorSet, addr: str) -> Option<ValidatorInfo> {
+    for i in 0..vs.validators.len() {
+        if vs.validators[i].address == addr {
+            return .Some(ValidatorInfo {
+                address: vs.validators[i].address.clone()
+                pubkey: vs.validators[i].pubkey
+                stake: vs.validators[i].stake
+            })
+        }
+    }
+    .None
+}
+
+pub fn ValidatorSet.is_validator(vs: ValidatorSet, addr: str) -> bool {
+    vs.find(addr).is_some()
+}
+
+pub fn ValidatorSet.total_stake(vs: ValidatorSet) -> u64 {
+    let sum: u64 = 0
+    for i in 0..vs.validators.len() {
+        sum += vs.validators[i].stake
+    }
+    sum
+}
+
+pub fn ValidatorSet.proposer_for(vs: ValidatorSet, epoch_id: u64, round: u32) -> Option<str> {
+    if vs.validators.len() == 0 {
+        return .None
+    }
+    let idx = (epoch_id + round.to_u64()) % vs.validators.len()
+    .Some(vs.validators[idx].address.clone())
+}

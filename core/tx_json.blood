@@ -1,0 +1,67 @@
+// Wire JSON serialization/deserialization for Octra transactions.
+
+@derive(std.Json)
+pub struct TxWire {
+    pub from: str
+    pub to_: str
+    pub amount: str
+    pub nonce: u64
+    pub ou: str
+    pub timestamp: str
+    pub signature: str
+    pub op_type: str
+    pub public_key: str
+    pub message: str
+    pub encrypted_data: str
+}
+
+priv fn opt_of_nonempty(s: str) -> Option<str> {
+    if s.len() == 0 { .None } else { .Some(s.clone()) }
+}
+
+pub fn tx_from_wire(w: TxWire) -> Transaction fails { TxError } {
+    let op = if w.op_type.len() == 0 { OpType.Standard } else { op_type_from_str(w.op_type)? }
+    let ts = if w.timestamp.len() == 0 { "0.0" } else { w.timestamp.clone() }
+    let amount = normalize_decimal(w.amount)?
+    let ou = normalize_decimal(w.ou)?
+    Transaction {
+        from: w.from.clone()
+        to_: w.to_.clone()
+        amount
+        nonce: w.nonce
+        ou
+        timestamp_json: ts
+        signature: w.signature.clone()
+        public_key: opt_of_nonempty(w.public_key)
+        message: opt_of_nonempty(w.message)
+        op_type: op
+        encrypted_data: opt_of_nonempty(w.encrypted_data)
+    }
+}
+
+pub fn tx_from_json(raw: str) -> Transaction fails { TxError } {
+    let w = std.json.decode<TxWire>(raw) catch {
+        std.json.Bad { .. } => fail TxError { code: "bad_json", msg: "malformed transaction json" }
+    }
+    tx_from_wire(w)?
+}
+
+pub fn tx_to_wire(tx: Transaction) -> TxWire {
+    TxWire {
+        from: tx.from.clone()
+        to_: tx.to_.clone()
+        amount: tx.amount.clone()
+        nonce: tx.nonce
+        ou: tx.ou.clone()
+        timestamp: tx.timestamp_json.clone()
+        signature: tx.signature.clone()
+        op_type: op_type_to_str(tx.op_type)
+        public_key: match tx.public_key { .Some(k) => k.clone(), .None => "" }
+        message: match tx.message { .Some(m) => m.clone(), .None => "" }
+        encrypted_data: match tx.encrypted_data { .Some(d) => d.clone(), .None => "" }
+    }
+}
+
+pub fn tx_to_json(tx: Transaction) -> str {
+    std.json.encode(tx_to_wire(tx))
+}

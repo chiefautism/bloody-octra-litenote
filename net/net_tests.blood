@@ -1,0 +1,124 @@
+// Tests for octra_net: hash_domain, OCE1 codec, P2P frame, and peer registry.
+
+test "hash_domain nil and separation" {
+    let z = nil_hash()
+    assert is_nil(z)
+    let a = hash("octra:vote:v2", std.bytes.of_str("abc").view_of())
+    let b = hash("octra:propose:v4", std.bytes.of_str("abc").view_of())
+    assert !is_nil(a)
+    assert std.enc.hex_32(a) != std.enc.hex_32(b)
+}
+
+test "oce1 encode decode roundtrip" {
+    let w = OceWriter.new()
+    w.put_u8(0x2a)
+    w.put_u16(4)
+    w.put_u32(19000)
+    w.put_u64(1278039)
+    w.put_bool(true)
+    w.put_str("octra-devnet-9871-cluster")
+    let h = hash("tag", std.bytes.of_str("payload").view_of())
+    w.put_hash32(h)
+
+    let r = OceReader.from_bytes(w.as_bytes())
+    assert r.get_u8()? == 0x2a
+    assert r.get_u16()? == 4
+    assert r.get_u32()? == 19000
+    assert r.get_u64()? == 1278039
+    assert r.get_bool()?
+    assert r.get_str()? == "octra-devnet-9871-cluster"
+    let h2 = r.get_hash32()?
+    assert std.enc.hex_32(h2) == std.enc.hex_32(h)
+    assert r.remaining() == 0
+}
+
+test "p2p frame roundtrip and payload cap" {
+    let hello = HelloMessage {
+        chain_id: "octra-devnet-9871-cluster"
+        node_addr: "oct6wMiXWiH5SKkfpXC9RvGEBTyPPMN9NgQxVWPDwjhmtcZ"
+        pubkey_b64: "JelwQefvI87auUsGN9ZC+U7xJQa5z7Q0jrETO6yawqU="
+        advertise: "127.0.0.1:19000"
+        head_epoch: 1278039
+        proto_version: 4
+    }
+    let json = std.json.encode(hello)
+    let f = Frame { msg_type: MSG_HELLO, payload: std.bytes.of_str(json) }
+    let wire = encode_frame(f)?
+    assert wire[4] == MSG_HELLO
+    let dec = decode_frame(wire.view_of())?
+    assert dec.msg_type == MSG_HELLO
+    assert msg_type_name(dec.msg_type) == "HELLO"
+    let dec_str = std.text.from_utf8(dec.payload)?
+    let hello2 = std.json.decode<HelloMessage>(dec_str)?
+    assert hello2 == hello
+
+    // Oversized PING (>4096 bytes) must fail.
+    let big: Vec<u8> = Vec.with_capacity(5000)
+    for _ in 0..5000u64 {
+        big.push(0u8)
+    }
+    let ok = try {
+        let _ = encode_frame(Frame { msg_type: MSG_PING, payload: move big })?
+        true
+    } catch { FrameError { .. } => false }
+    assert !ok
+}
+
+test "tx seen deduplication" {
+    let seen = TxSeen.with_cap(4)
+    assert seen.mark_if_new("tx1")
+    assert !seen.mark_if_new("tx1")
+    assert seen.mark_if_new("tx2")
+}
+
+test "live tcp p2p hello handshake over loopback" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        let server_hello = HelloMessage {
+            chain_id: "octra-devnet-9871-cluster"
+            node_addr: "octServer"
+            pubkey_b64: "serverpk"
+            advertise: "127.0.0.1:$port"
+            head_epoch: 42
+            proto_version: 4
+        }
+        let client_hello = HelloMessage {
+            chain_id: "octra-devnet-9871-cluster"
+            node_addr: "octClient"
+            pubkey_b64: "clientpk"
+            advertise: "127.0.0.1:0"
+            head_epoch: 41
+            proto_version: 4
+        }
+
+        let got_client: Option<HelloMessage> = .None
+        let got_server: Option<HelloMessage> = .None
+
+        scope {
+            let srv = fork {
+                try {
+                    let conn = std.sys.Net.accept(listener)?
+                    p2p_handle_conn(move conn, server_hello)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+            }
+            got_server = try {
+                .Some(p2p_dial_hello(std.sys.SocketAddr.localhost(port), client_hello)?)
+            } catch {
+                FrameError { .. } => .None
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+                std.json.Bad { .. } => .None
+            }
+            got_client = std.tasks.Task.join_ok(move srv)
+        }
+
+        assert got_server is .Some(s) && s.node_addr == "octServer" && s.head_epoch == 42
+        assert got_client is .Some(c) && c.node_addr == "octClient" && c.head_epoch == 41
+    }
+}

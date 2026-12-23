@@ -1,0 +1,389 @@
+// Octra transactions, canonical signing/hashing, fee schedule, and envelope checks.
+// Mirrors lib/core/transaction.ml and lib/core/tx_envelope.ml.
+
+@derive(Copy, Eq, Show)
+pub enum Priority {
+    Express
+    High
+    Normal
+    Low
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpType {
+    Standard
+    EncryptOp
+    DecryptOp
+    PrivateOp
+    LegacyDeploy
+    ProgramDeploy
+    LegacyCall
+    ProgramExec
+    MultiExec
+    LegacyUpgrade
+    CircleDeploy
+    CircleProgramUpdate
+    CircleAssetPut
+    CircleAssetPutEncrypted
+    CircleSealedSlotPut
+    CircleSlotPolicyPut
+    CircleStateDescriptorPut
+    CircleBalanceCellPut
+    CircleRegisterCellPut
+    CircleTransportPolicyPut
+    CircleHfhePolicyPut
+    CircleKeyPolicyPut
+    CircleKeyGrant
+    CircleKeyExtend
+    CircleKeyRevoke
+    CircleKeyErase
+    CircleOutboxOpen
+    CircleRelayClaim
+    CircleRelayCancel
+    CircleIngressCommit
+    CircleCall
+    ValidatorSetUpdate
+    ValidatorReady
+    ValidatorBond
+    ValidatorExit
+    ValidatorWithdraw
+    ValidatorEvidence
+    StealthOp
+    ClaimOp
+    RecryptOp
+    KeySwitch
+    Op01Burn
+    ComputeFund
+    ComputeReturn
+    ComputeSettle
+}
+
+pub struct TxError {
+    pub code: str
+    pub msg: str
+}
+
+pub fn op_type_to_str(op: OpType) -> str {
+    match op {
+        .Standard => "standard"
+        .EncryptOp => "encrypt"
+        .DecryptOp => "decrypt"
+        .PrivateOp => "private"
+        .LegacyDeploy => "deploy"
+        .ProgramDeploy => "program_deploy"
+        .LegacyCall => "call"
+        .ProgramExec => "program_exec"
+        .MultiExec => "multi_exec"
+        .LegacyUpgrade => "upgrade"
+        .CircleDeploy => "deploy_circle"
+        .CircleProgramUpdate => "circle_program_update"
+        .CircleAssetPut => "circle_asset_put"
+        .CircleAssetPutEncrypted => "circle_asset_put_encrypted"
+        .CircleSealedSlotPut => "circle_sealed_slot_put"
+        .CircleSlotPolicyPut => "circle_slot_policy_put"
+        .CircleStateDescriptorPut => "circle_state_descriptor_put"
+        .CircleBalanceCellPut => "circle_balance_cell_put"
+        .CircleRegisterCellPut => "circle_register_cell_put"
+        .CircleTransportPolicyPut => "circle_transport_policy_put"
+        .CircleHfhePolicyPut => "circle_hfhe_policy_put"
+        .CircleKeyPolicyPut => "circle_key_policy_put"
+        .CircleKeyGrant => "circle_key_grant"
+        .CircleKeyExtend => "circle_key_extend"
+        .CircleKeyRevoke => "circle_key_revoke"
+        .CircleKeyErase => "circle_key_erase"
+        .CircleOutboxOpen => "circle_outbox_open"
+        .CircleRelayClaim => "circle_relay_claim"
+        .CircleRelayCancel => "circle_relay_cancel"
+        .CircleIngressCommit => "circle_ingress_commit"
+        .CircleCall => "circle_call"
+        .ValidatorSetUpdate => "validator_set_update"
+        .ValidatorReady => "validator_ready"
+        .ValidatorBond => "validator_bond"
+        .ValidatorExit => "validator_exit"
+        .ValidatorWithdraw => "validator_withdraw"
+        .ValidatorEvidence => "validator_evidence"
+        .StealthOp => "stealth"
+        .ClaimOp => "claim"
+        .RecryptOp => "recrypt"
+        .KeySwitch => "key_switch"
+        .Op01Burn => "op01_burn"
+        .ComputeFund => "compute_fund"
+        .ComputeReturn => "compute_return"
+        .ComputeSettle => "compute_settle"
+    }
+}
+
+pub fn op_type_from_str(s: str) -> OpType fails { TxError } {
+    if s == "standard" { return .Standard }
+    if s == "encrypt" { return .EncryptOp }
+    if s == "decrypt" { return .DecryptOp }
+    if s == "private" { return .PrivateOp }
+    if s == "deploy" { return .LegacyDeploy }
+    if s == "program_deploy" { return .ProgramDeploy }
+    if s == "call" { return .LegacyCall }
+    if s == "program_exec" { return .ProgramExec }
+    if s == "multi_exec" { return .MultiExec }
+    if s == "upgrade" { return .LegacyUpgrade }
+    if s == "deploy_circle" { return .CircleDeploy }
+    if s == "circle_program_update" { return .CircleProgramUpdate }
+    if s == "circle_asset_put" { return .CircleAssetPut }
+    if s == "circle_asset_put_encrypted" { return .CircleAssetPutEncrypted }
+    if s == "circle_sealed_slot_put" { return .CircleSealedSlotPut }
+    if s == "circle_slot_policy_put" { return .CircleSlotPolicyPut }
+    if s == "circle_state_descriptor_put" { return .CircleStateDescriptorPut }
+    if s == "circle_balance_cell_put" { return .CircleBalanceCellPut }
+    if s == "circle_register_cell_put" { return .CircleRegisterCellPut }
+    if s == "circle_transport_policy_put" { return .CircleTransportPolicyPut }
+    if s == "circle_hfhe_policy_put" { return .CircleHfhePolicyPut }
+    if s == "circle_key_policy_put" { return .CircleKeyPolicyPut }
+    if s == "circle_key_grant" { return .CircleKeyGrant }
+    if s == "circle_key_extend" { return .CircleKeyExtend }
+    if s == "circle_key_revoke" { return .CircleKeyRevoke }
+    if s == "circle_key_erase" { return .CircleKeyErase }
+    if s == "circle_outbox_open" { return .CircleOutboxOpen }
+    if s == "circle_relay_claim" { return .CircleRelayClaim }
+    if s == "circle_relay_cancel" { return .CircleRelayCancel }
+    if s == "circle_ingress_commit" { return .CircleIngressCommit }
+    if s == "circle_call" { return .CircleCall }
+    if s == "validator_set_update" { return .ValidatorSetUpdate }
+    if s == "validator_ready" { return .ValidatorReady }
+    if s == "validator_bond" { return .ValidatorBond }
+    if s == "validator_exit" { return .ValidatorExit }
+    if s == "validator_withdraw" { return .ValidatorWithdraw }
+    if s == "validator_evidence" { return .ValidatorEvidence }
+    if s == "stealth" { return .StealthOp }
+    if s == "claim" { return .ClaimOp }
+    if s == "recrypt" { return .RecryptOp }
+    if s == "key_switch" { return .KeySwitch }
+    if s == "op01_burn" { return .Op01Burn }
+    if s == "compute_fund" { return .ComputeFund }
+    if s == "compute_return" { return .ComputeReturn }
+    if s == "compute_settle" { return .ComputeSettle }
+    fail TxError { code: "invalid_op_type", msg: "unsupported op_type: $s" }
+}
+
+pub struct Transaction {
+    pub from: str
+    pub to_: str
+    pub amount: str
+    pub nonce: u64
+    pub ou: str
+    pub timestamp_json: str
+    pub signature: str
+    pub public_key: Option<str>
+    pub message: Option<str>
+    pub op_type: OpType
+    pub encrypted_data: Option<str>
+}
+
+pub fn normalize_decimal(s: str) -> str fails { TxError } {
+    if s.len() == 0 || s.len() > 1024 {
+        fail TxError { code: "invalid_amount", msg: "decimal length out of range" }
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail TxError { code: "invalid_amount", msg: "non-digit in decimal string" }
+        }
+    }
+    let start: u64 = 0
+    while start + 1 < s.len() && s.byte(start) == '0' {
+        start += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() - start)
+    for i in start..s.len() {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: true, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn push_money_fields(mut out: std.bytes.Bytes, tx: Transaction) fails { TxError } {
+    let amount = normalize_decimal(tx.amount)?
+    let ou = normalize_decimal(tx.ou)?
+    out.push_str("{\"from\":")
+    push_json_str(mut out, tx.from)
+    out.push_str(",\"to_\":")
+    push_json_str(mut out, tx.to_)
+    out.push_str(",\"amount\":")
+    push_json_str(mut out, amount)
+    out.push_str(",\"nonce\":")
+    out.push_u64(tx.nonce)
+    out.push_str(",\"ou\":")
+    push_json_str(mut out, ou)
+    out.push_str(",\"timestamp\":")
+    out.push_str(tx.timestamp_json)
+}
+
+pub fn serialize_for_signing(tx: Transaction) -> str fails { TxError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_money_fields(mut out, tx)?
+    out.push_str(",\"op_type\":")
+    push_json_str(mut out, op_type_to_str(tx.op_type))
+    if tx.encrypted_data is .Some(ed) {
+        out.push_str(",\"encrypted_data\":")
+        push_json_str(mut out, ed)
+    }
+    if tx.message is .Some(m) {
+        out.push_str(",\"message\":")
+        push_json_str(mut out, m)
+    }
+    out.push_byte('}')
+    out.to_str() catch {
+        std.Malformed { .. } => fail TxError { code: "malformed", msg: "utf8 encode failed" }
+    }
+}
+
+pub fn tx_hash(tx: Transaction) -> str fails { TxError } {
+    let out = std.bytes.Bytes.with_capacity(384)
+    push_money_fields(mut out, tx)?
+    out.push_str(",\"signature\":")
+    push_json_str(mut out, tx.signature)
+    out.push_str(",\"op_type\":")
+    push_json_str(mut out, op_type_to_str(tx.op_type))
+    out.push_str(",\"public_key\":")
+    match tx.public_key {
+        .None => out.push_str("null")
+        .Some(pk) => push_json_str(mut out, pk)
+    }
+    out.push_str(",\"message\":")
+    match tx.message {
+        .None => out.push_str("null")
+        .Some(m) => push_json_str(mut out, m)
+    }
+    out.push_str(",\"encrypted_data\":")
+    match tx.encrypted_data {
+        .None => out.push_str("null")
+        .Some(ed) => push_json_str(mut out, ed)
+    }
+    out.push_byte('}')
+    let digest = std.crypto.sha256(out.view_of())
+    std.enc.hex_32(digest)
+}
+
+pub fn sign_tx(tx: Transaction, seed: [u8; 32]) -> Transaction fails { TxError } {
+    let msg = serialize_for_signing(tx)?
+    let msg_bytes = std.bytes.of_str(msg)
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg_bytes.view_of())
+    let sig_v: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64u64 {
+        sig_v.push(sig[i])
+    }
+    let sig_b64 = std.enc.base64_str(sig_v.view_of(), .Standard)
+    let pk_b64 = pubkey_b64_from_seed(seed)
+    Transaction {
+        from: tx.from.clone()
+        to_: tx.to_.clone()
+        amount: tx.amount.clone()
+        nonce: tx.nonce
+        ou: tx.ou.clone()
+        timestamp_json: tx.timestamp_json.clone()
+        signature: sig_b64
+        public_key: .Some(pk_b64)
+        message: match tx.message { .Some(m) => .Some(m.clone()), .None => .None }
+        op_type: tx.op_type
+        encrypted_data: match tx.encrypted_data { .Some(e) => .Some(e.clone()), .None => .None }
+    }
+}
+
+pub fn verify_tx_signature(tx: Transaction, pub_b64: str) -> bool {
+    let pk_vec = std.enc.base64_decode_vec(std.bytes.of_str(pub_b64).view_of(), .Standard) catch {
+        std.Malformed { .. } => return false
+    }
+    if pk_vec.len() != 32 {
+        return false
+    }
+    let sig_vec = std.enc.base64_decode_vec(std.bytes.of_str(tx.signature).view_of(), .Standard) catch {
+        std.Malformed { .. } => return false
+    }
+    if sig_vec.len() != 64 {
+        return false
+    }
+    let msg = serialize_for_signing(tx) catch { TxError { .. } => return false }
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        pk[i] = pk_vec[i]
+    }
+    let msg_bytes = std.bytes.of_str(msg)
+    match std.crypto.ed25519_verify_bytes(pk, msg_bytes.view_of(), sig_vec.view_of()) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn check_envelope(tx: Transaction) fails { TxError } {
+    if !is_valid_address(tx.from) {
+        fail TxError { code: "invalid_address", msg: "invalid sender address" }
+    }
+    if !is_valid_address(tx.to_) {
+        fail TxError { code: "invalid_address", msg: "invalid recipient address" }
+    }
+    let pk_b64 = match tx.public_key {
+        .Some(k) => k
+        .None => fail TxError { code: "invalid_signature", msg: "sender public key is missing" }
+    }
+    if pk_b64.len() > 44 {
+        fail TxError { code: "tx_too_large", msg: "public key encoding is too long" }
+    }
+    if !verify_address_pubkey(tx.from, pk_b64) {
+        fail TxError { code: "invalid_address", msg: "sender public key does not match address" }
+    }
+    if !verify_tx_signature(tx, pk_b64) {
+        fail TxError { code: "invalid_signature", msg: "ed25519 signature verification failed" }
+    }
+}
+
+pub fn circle_asset_fee_bucket(raw_size: u64) -> u64 {
+    if raw_size <= 4096 { return 5000 }
+    if raw_size <= 16384 { return 10000 }
+    if raw_size <= 32768 { return 20000 }
+    if raw_size <= 131072 { return 40000 }
+    if raw_size <= 524288 { return 80000 }
+    if raw_size <= 2097152 { return 160000 }
+    if raw_size <= 8388608 { return 320000 }
+    640000
+}
+
+pub fn ou_cost(tx: Transaction) -> u64 {
+    match tx.op_type {
+        .EncryptOp | .DecryptOp | .ClaimOp | .KeySwitch => 3000
+        .PrivateOp | .StealthOp | .RecryptOp | .ValidatorEvidence => 5000
+        .LegacyDeploy | .LegacyUpgrade | .CircleDeploy | .CircleProgramUpdate => 200000
+        .ProgramDeploy => {
+            let sz = match tx.encrypted_data { .Some(v) => v.len(), .None => 0 }
+            200000 + (((sz + 1023) / 1024) * 1000)
+        }
+        .CircleAssetPut | .CircleAssetPutEncrypted | .CircleSealedSlotPut
+        | .CircleBalanceCellPut | .CircleRegisterCellPut => {
+            match tx.encrypted_data {
+                .None => 5000
+                .Some(b64) => circle_asset_fee_bucket(((b64.len() + 3) / 4) * 3)
+            }
+        }
+        .CircleOutboxOpen | .CircleRelayClaim | .CircleRelayCancel | .CircleIngressCommit => 3000
+        .ComputeFund => 10000
+        _ => 1000
+    }
+}
+
+pub fn priority_of(tx: Transaction) -> Priority {
+    let min_ou = ou_cost(tx)
+    let ou = std.num.parse_u64(tx.ou) ?? 0
+    if ou <= min_ou { return .Low }
+    if ou <= min_ou * 2 { return .Normal }
+    if ou <= min_ou * 5 { return .High }
+    .Express
+}
+
+pub fn priority_rank(p: Priority) -> u64 {
+    match p {
+        .Express => 0
+        .High => 1
+        .Normal => 2
+        .Low => 3
+    }
+}

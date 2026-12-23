@@ -1,0 +1,104 @@
+// Base58 encoding and decoding matching Octra's Base58 alphabet.
+
+pub const ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+pub struct Base58Error {
+    pub msg: str
+}
+
+pub fn encode(input: [u8]) -> str {
+    let leading_zeros: u64 = 0
+    while leading_zeros < input.len() && input[leading_zeros] == 0u8 {
+        leading_zeros += 1
+    }
+
+    // Repeated division of big-endian byte array by 58.
+    let digits: Vec<u8> = []
+    for i in leading_zeros..input.len() {
+        let carry: u64 = input[i].to_u64()
+        for d in mut digits {
+            carry += d.to_u64() * 256
+            d = (carry % 58).to_u8()
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+
+    let out = ""
+    for _ in 0..leading_zeros {
+        out.push("1")
+    }
+    let idx = digits.len()
+    while idx > 0 {
+        idx -= 1
+        let d = digits[idx].to_u64()
+        out.push(ALPHABET[d..d + 1])
+    }
+    out
+}
+
+pub fn is_base58_char(b: u8) -> bool {
+    if b >= '1' && b <= '9' {
+        return true
+    }
+    if b >= 'A' && b <= 'H' {
+        return true
+    }
+    if b >= 'J' && b <= 'N' {
+        return true
+    }
+    if b >= 'P' && b <= 'Z' {
+        return true
+    }
+    if b >= 'a' && b <= 'k' {
+        return true
+    }
+    if b >= 'm' && b <= 'z' {
+        return true
+    }
+    false
+}
+
+priv fn char_value(b: u8) -> u64 fails { Base58Error } {
+    for i in 0..58u64 {
+        if ALPHABET.byte(i) == b {
+            return i
+        }
+    }
+    fail Base58Error { msg: "invalid base58 character" }
+}
+
+pub fn decode(s: str) -> Vec<u8> fails { Base58Error } {
+    let leading_ones: u64 = 0
+    while leading_ones < s.len() && s.byte(leading_ones) == '1' {
+        leading_ones += 1
+    }
+
+    let bytes: Vec<u8> = []
+    for i in leading_ones..s.len() {
+        let carry = char_value(s.byte(i))?
+        for b in mut bytes {
+            carry += b.to_u64() * 58
+            b = (carry & 0xFF).to_u8()
+            carry = carry >> 8
+        }
+        while carry > 0 {
+            bytes.push((carry & 0xFF).to_u8())
+            carry = carry >> 8
+        }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(leading_ones + bytes.len())
+    for _ in 0..leading_ones {
+        out.push(0u8)
+    }
+    let idx = bytes.len()
+    while idx > 0 {
+        idx -= 1
+        out.push(bytes[idx])
+    }
+    out
+}

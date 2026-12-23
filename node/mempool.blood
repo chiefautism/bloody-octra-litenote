@@ -1,0 +1,137 @@
+// Priority transaction mempool with deduplication and proposal batch selection.
+
+pub struct PoolEntry {
+    pub hash: str
+    pub tx: Transaction
+    pub priority_rank: u64
+    pub ou: u64
+}
+
+pub struct Mempool {
+    pub entries: Vec<PoolEntry>
+    pub seen_hashes: Set<str>
+    pub seen_nonces: Set<str>
+}
+
+pub fn Mempool.new() -> Mempool {
+    Mempool {
+        entries: []
+        seen_hashes: Set.new()
+        seen_nonces: Set.new()
+    }
+}
+
+pub fn Mempool.len(mp: Mempool) -> u64 {
+    mp.entries.len()
+}
+
+pub fn Mempool.insert(mut mp: Mempool, move tx: Transaction) -> str fails { TxError } {
+    let h = tx_hash(tx)?
+    if mp.seen_hashes.contains(h) {
+        fail TxError { code: "duplicate_tx", msg: "transaction already in mempool" }
+    }
+    let nonce_key = "${tx.from}:${tx.nonce}"
+    if mp.seen_nonces.contains(nonce_key) {
+        fail TxError { code: "duplicate_nonce", msg: "duplicate sender nonce in mempool" }
+    }
+    let rank = priority_rank(priority_of(tx))
+    let ou = std.num.parse_u64(tx.ou) ?? 0
+    let _ = mp.seen_hashes.insert(h.clone())
+    let _ = mp.seen_nonces.insert(move nonce_key)
+    mp.entries.push(PoolEntry {
+        hash: h.clone()
+        tx: move tx
+        priority_rank: rank
+        ou
+    })
+    h
+}
+
+pub fn Mempool.drain_batch(mut mp: Mempool, max_txs: u64, max_ou: u64) -> Vec<Transaction> {
+    // Sort by priority_rank asc, then ou desc (simple insertion/selection for clean determinism).
+    let selected: Vec<Transaction> = []
+    let total_ou: u64 = 0
+    let remaining: Vec<PoolEntry> = []
+
+    // Pick up to max_txs best entries.
+    let used: Vec<bool> = Vec.with_capacity(mp.entries.len())
+    for _ in 0..mp.entries.len() {
+        used.push(false)
+    }
+
+    while selected.len() < max_txs {
+        let best_idx: Option<u64> = .None
+        for i in 0..mp.entries.len() {
+            if used[i] {
+                continue
+            }
+            if total_ou + mp.entries[i].ou > max_ou {
+                continue
+            }
+            match best_idx {
+                .None => { best_idx = .Some(i) }
+                .Some(b) => {
+                    let e = mp.entries[i]
+                    let be = mp.entries[b]
+                    if e.priority_rank < be.priority_rank
+                        || (e.priority_rank == be.priority_rank && e.ou > be.ou) {
+                        best_idx = .Some(i)
+                    }
+                }
+            }
+        }
+        match best_idx {
+            .None => break
+            .Some(idx) => {
+                used[idx] = true
+                total_ou += mp.entries[idx].ou
+                let e = mp.entries[idx]
+                selected.push(Transaction {
+                    from: e.tx.from.clone()
+                    to_: e.tx.to_.clone()
+                    amount: e.tx.amount.clone()
+                    nonce: e.tx.nonce
+                    ou: e.tx.ou.clone()
+                    timestamp_json: e.tx.timestamp_json.clone()
+                    signature: e.tx.signature.clone()
+                    public_key: match e.tx.public_key { .Some(k) => .Some(k.clone()), .None => .None }
+                    message: match e.tx.message { .Some(m) => .Some(m.clone()), .None => .None }
+                    op_type: e.tx.op_type
+                    encrypted_data: match e.tx.encrypted_data { .Some(d) => .Some(d.clone()), .None => .None }
+                })
+            }
+        }
+    }
+
+    let next_hashes: Set<str> = Set.new()
+    let next_nonces: Set<str> = Set.new()
+    for i in 0..mp.entries.len() {
+        if !used[i] {
+            let e = mp.entries[i]
+            let _ = next_hashes.insert(e.hash.clone())
+            let _ = next_nonces.insert("${e.tx.from}:${e.tx.nonce}")
+            remaining.push(PoolEntry {
+                hash: e.hash.clone()
+                tx: Transaction {
+                    from: e.tx.from.clone()
+                    to_: e.tx.to_.clone()
+                    amount: e.tx.amount.clone()
+                    nonce: e.tx.nonce
+                    ou: e.tx.ou.clone()
+                    timestamp_json: e.tx.timestamp_json.clone()
+                    signature: e.tx.signature.clone()
+                    public_key: match e.tx.public_key { .Some(k) => .Some(k.clone()), .None => .None }
+                    message: match e.tx.message { .Some(m) => .Some(m.clone()), .None => .None }
+                    op_type: e.tx.op_type
+                    encrypted_data: match e.tx.encrypted_data { .Some(d) => .Some(d.clone()), .None => .None }
+                }
+                priority_rank: e.priority_rank
+                ou: e.ou
+            })
+        }
+    }
+    mp.entries = move remaining
+    mp.seen_hashes = move next_hashes
+    mp.seen_nonces = move next_nonces
+    selected
+}

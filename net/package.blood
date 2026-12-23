@@ -1,0 +1,6 @@
+Package {
+    name: "octra_net"
+    deps: [
+        Dep { name: "octra_core" }
+    ]
+}

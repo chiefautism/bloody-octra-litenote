@@ -1,0 +1,88 @@
+// Consensus hashing and Ed25519 vote/proposal signing matching lib/consensus/c_hash.ml.
+
+pub fn proposal_id(h: EpochHeader) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_u16(h.proto_version)
+    w.put_str(h.chain_id)
+    w.put_u64(h.epoch_id)
+    w.put_hash32(h.prev_state_root)
+    w.put_hash32(h.tx_list_hash)
+    w.put_hash32(h.receipt_root)
+    w.put_hash32(h.proposed_state_root)
+    if h.proto_version == PROTO_VERSION_CURRENT {
+        w.put_hash32(h.parent_commit_hash)
+    }
+    w.put_str(h.creator_addr)
+    w.put_u64(h.txid_hi)
+    w.put_u64(h.ts_bits)
+    let tag = if h.proto_version == PROTO_VERSION_CURRENT {
+        "octra:epoch_proposal_id:v4"
+    } else {
+        "octra:epoch_proposal_id:v3"
+    }
+    hash(tag, w.as_bytes())
+}
+
+pub fn vote_sign_bytes(v: Vote) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(v.chain_id)
+    w.put_u64(v.epoch_id)
+    w.put_u32(v.round)
+    w.put_u8(vote_type_to_u8(v.vote_type))
+    w.put_hash32(v.proposal_id)
+    hash("octra:vote:v2", w.as_bytes())
+}
+
+pub fn propose_sign_bytes(p: Propose) -> [u8; 32] {
+    let pid = proposal_id(p.header)
+    let w = OceWriter.new()
+    w.put_str(p.chain_id)
+    w.put_u64(p.epoch_id)
+    w.put_u32(p.round)
+    w.put_opt_u32(p.valid_round)
+    w.put_hash32(pid)
+    let tag = if p.header.proto_version == PROTO_VERSION_CURRENT {
+        "octra:propose:v4"
+    } else {
+        "octra:propose:v3"
+    }
+    hash(tag, w.as_bytes())
+}
+
+pub fn tx_list_hash(tx_hashes: Vec<[u8; 32]>) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_hash32_list(tx_hashes)
+    hash("octra:tx_list_hash:v1", w.as_bytes())
+}
+
+pub fn receipt_root(receipts_json: Vec<str>) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str_list(receipts_json)
+    hash("octra:preverify_receipt_root:v1", w.as_bytes())
+}
+
+pub fn sign_vote(v: Vote, seed: [u8; 32]) -> Vote {
+    let msg = vote_sign_bytes(v)
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+    Vote {
+        chain_id: v.chain_id.clone()
+        epoch_id: v.epoch_id
+        round: v.round
+        vote_type: v.vote_type
+        proposal_id: v.proposal_id
+        validator: v.validator.clone()
+        signature: sig
+    }
+}
+
+pub fn verify_vote_sig(vs: ValidatorSet, v: Vote) -> bool {
+    let info = match vs.find(v.validator) {
+        .Some(i) => i
+        .None => return false
+    }
+    let msg = vote_sign_bytes(v)
+    match std.crypto.ed25519_verify_bytes(info.pubkey, msg, v.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}

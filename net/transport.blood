@@ -1,0 +1,82 @@
+// Live TCP P2P framed transport over std.sys.Net.
+
+pub fn send_frame_tcp(fd: std.os.Fd, f: Frame) needs { std.sys.Net } fails { FrameError, std.sys.IoError } {
+    let wire = encode_frame(f)?
+    std.sys.Net.send(fd, wire.view_of())?
+}
+
+priv fn recv_exact_tcp(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net } fails { FrameError, std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    while buf.len() < n {
+        let want = n - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, want)?
+        if got == 0 {
+            fail FrameError { msg: "connection_closed" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn recv_frame_tcp(fd: std.os.Fd) -> Frame needs { std.sys.Net } fails { FrameError, std.sys.IoError } {
+    let hdr = recv_exact_tcp(fd, 4)?
+    let r = OceReader.from_bytes(hdr.view_of())
+    let frame_len = (r.get_u32() catch { OceError { .. } => fail FrameError { msg: "bad_len" } }).to_u64()
+    if frame_len == 0 || frame_len > MAX_FRAME_SIZE {
+        fail FrameError { msg: "frame_len_out_of_range" }
+    }
+    let body = recv_exact_tcp(fd, frame_len)?
+    let msg_type = body[0]
+    let payload_len = frame_len - 1
+    if payload_len > max_payload_size(msg_type) {
+        fail FrameError { msg: "frame_payload_too_large" }
+    }
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0..payload_len {
+        payload.push(body[1 + i])
+    }
+    Frame { msg_type, payload }
+}
+
+pub fn p2p_dial_hello(
+    addr: std.sys.SocketAddr,
+    local_hello: HelloMessage,
+) -> HelloMessage needs { std.sys.Net } fails { FrameError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let json = std.json.encode(local_hello)
+    send_frame_tcp(fd, Frame { msg_type: MSG_HELLO, payload: std.bytes.of_str(json) })?
+    let ack = recv_frame_tcp(fd)?
+    if ack.msg_type != MSG_HELLO_ACK {
+        fail FrameError { msg: "expected HELLO_ACK" }
+    }
+    let text = std.text.from_utf8(ack.payload)?
+    std.json.decode<HelloMessage>(text)?
+}
+
+pub fn p2p_handle_conn(
+    move fd: std.os.Fd,
+    local_hello: HelloMessage,
+) -> Option<HelloMessage> needs { std.sys.Net } {
+    let res = try {
+        let req = recv_frame_tcp(fd)?
+        if req.msg_type == MSG_HELLO {
+            let text = std.text.from_utf8(req.payload)?
+            let remote = std.json.decode<HelloMessage>(text)?
+            let ack_json = std.json.encode(local_hello)
+            send_frame_tcp(fd, Frame { msg_type: MSG_HELLO_ACK, payload: std.bytes.of_str(ack_json) })?
+            .Some(move remote)
+        } else if req.msg_type == MSG_PING {
+            send_frame_tcp(fd, Frame { msg_type: MSG_PONG, payload: req.payload })?
+            .None
+        } else {
+            .None
+        }
+    } catch {
+        FrameError { .. } => .None
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+    std.sys.Net.close_quiet(move fd)
+    res
+}

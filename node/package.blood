@@ -1,0 +1,10 @@
+Package {
+    name: "octra_node"
+    entry: "main"
+    deps: [
+        Dep { name: "octra_core" }
+        Dep { name: "octra_net" }
+        Dep { name: "octra_consensus" }
+        Dep { name: "octra_storage" }
+    ]
+}

@@ -1,0 +1,44 @@
+// Domain-separated SHA-256 hashing matching net/hash_domain.ml.
+// hash(tag, payload) = SHA256(tag || 0x00 || payload)
+
+pub fn nil_hash() -> [u8; 32] {
+    [0u8; 32]
+}
+
+pub fn is_nil(h: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if h[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn hash(tag: str, payload: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let tag_bytes = std.bytes.of_str(tag)
+    h.update(tag_bytes.view_of())
+    let sep: [u8; 1] = [0u8]
+    h.update(sep)
+    h.update(payload)
+    h.finish()
+}
+
+pub fn hash_hex(tag: str, payload: [u8]) -> str {
+    std.enc.hex_32(hash(tag, payload))
+}
+
+pub fn hash32_from_hex(s: str) -> [u8; 32] fails { std.Malformed } {
+    if s.len() != 64 {
+        fail std.Malformed { at: 0 }
+    }
+    let v = std.enc.hex_decode_vec(s)?
+    if v.len() != 32 {
+        fail std.Malformed { at: 0 }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}

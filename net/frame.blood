@@ -1,0 +1,144 @@
+// P2P wire framing matching net/p2p_frame.ml.
+// Format: [4B big-endian frame_len = 1 + payload.len][1B msg_type][payload]
+
+pub const MAX_FRAME_SIZE: u64 = 10000000
+
+pub const MSG_HELLO: u8 = 0x01
+pub const MSG_HELLO_ACK: u8 = 0x02
+pub const MSG_PING: u8 = 0x03
+pub const MSG_PONG: u8 = 0x04
+pub const MSG_HELLO_FINISH: u8 = 0x05
+pub const MSG_GET_PEERS: u8 = 0x10
+pub const MSG_PEERS: u8 = 0x11
+pub const MSG_PROFILE: u8 = 0x12
+pub const MSG_TX_GOSSIP: u8 = 0x20
+pub const MSG_PROOFCERT_GOSSIP: u8 = 0x21
+pub const MSG_CONS_PROPOSE: u8 = 0x30
+pub const MSG_CONS_VOTE: u8 = 0x31
+pub const MSG_CONS_FINALIZE: u8 = 0x32
+pub const MSG_CONS_TIMEOUT: u8 = 0x33
+pub const MSG_QUERY_EPOCH_ROOT: u8 = 0x34
+pub const MSG_EPOCH_ROOT_RESPONSE: u8 = 0x35
+pub const MSG_QUERY_BUNDLE: u8 = 0x36
+pub const MSG_BUNDLE_RESPONSE: u8 = 0x37
+pub const MSG_QUERY_CATCHUP_RANGE: u8 = 0x38
+pub const MSG_CATCHUP_RANGE_RESPONSE: u8 = 0x39
+pub const MSG_QUERY_CATCHUP_RANGE_V2: u8 = 0x3a
+pub const MSG_CATCHUP_RANGE_RESPONSE_V2: u8 = 0x3b
+pub const MSG_RESOURCE_ATTESTATION: u8 = 0x3c
+pub const MSG_VOTE_EVIDENCE: u8 = 0x3d
+pub const MSG_CONS_ROUND_SYNC: u8 = 0x3e
+pub const MSG_CONS_ROUND_FETCH: u8 = 0x3f
+pub const MSG_EPOCH_BROADCAST: u8 = 0x40
+pub const MSG_RESOURCE_COMPUTE: u8 = 0x41
+
+pub struct FrameError {
+    pub msg: str
+}
+
+pub struct Frame {
+    pub msg_type: u8
+    pub payload: Vec<u8>
+}
+
+pub fn max_payload_size(msg_type: u8) -> u64 {
+    if msg_type == MSG_HELLO || msg_type == MSG_HELLO_ACK || msg_type == MSG_HELLO_FINISH {
+        return 65536
+    }
+    if msg_type == MSG_PING || msg_type == MSG_PONG || msg_type == MSG_GET_PEERS {
+        return 4096
+    }
+    if msg_type == MSG_PEERS {
+        return 524288
+    }
+    if msg_type == MSG_TX_GOSSIP {
+        return 1048576
+    }
+    if msg_type == MSG_CONS_PROPOSE || msg_type == MSG_RESOURCE_ATTESTATION {
+        return 262144
+    }
+    if msg_type == MSG_CONS_FINALIZE {
+        return 1048576
+    }
+    if msg_type == MSG_BUNDLE_RESPONSE || msg_type == MSG_CATCHUP_RANGE_RESPONSE
+        || msg_type == MSG_CATCHUP_RANGE_RESPONSE_V2 || msg_type == MSG_EPOCH_BROADCAST {
+        return 8388608
+    }
+    if msg_type == MSG_RESOURCE_COMPUTE {
+        return 393216
+    }
+    16384
+}
+
+pub fn msg_type_name(msg_type: u8) -> str {
+    if msg_type == MSG_HELLO { return "HELLO" }
+    if msg_type == MSG_HELLO_ACK { return "HELLO_ACK" }
+    if msg_type == MSG_PING { return "PING" }
+    if msg_type == MSG_PONG { return "PONG" }
+    if msg_type == MSG_HELLO_FINISH { return "HELLO_FINISH" }
+    if msg_type == MSG_GET_PEERS { return "GET_PEERS" }
+    if msg_type == MSG_PEERS { return "PEERS" }
+    if msg_type == MSG_PROFILE { return "PROFILE" }
+    if msg_type == MSG_TX_GOSSIP { return "TX_GOSSIP" }
+    if msg_type == MSG_PROOFCERT_GOSSIP { return "PROOFCERT_GOSSIP" }
+    if msg_type == MSG_CONS_PROPOSE { return "CONS_PROPOSE" }
+    if msg_type == MSG_CONS_VOTE { return "CONS_VOTE" }
+    if msg_type == MSG_CONS_FINALIZE { return "CONS_FINALIZE" }
+    if msg_type == MSG_CONS_TIMEOUT { return "CONS_TIMEOUT" }
+    if msg_type == MSG_QUERY_EPOCH_ROOT { return "QUERY_EPOCH_ROOT" }
+    if msg_type == MSG_EPOCH_ROOT_RESPONSE { return "EPOCH_ROOT_RESPONSE" }
+    if msg_type == MSG_QUERY_BUNDLE { return "QUERY_BUNDLE" }
+    if msg_type == MSG_BUNDLE_RESPONSE { return "BUNDLE_RESPONSE" }
+    if msg_type == MSG_QUERY_CATCHUP_RANGE { return "QUERY_CATCHUP_RANGE_V1" }
+    if msg_type == MSG_CATCHUP_RANGE_RESPONSE { return "CATCHUP_RANGE_RESPONSE_V1" }
+    if msg_type == MSG_QUERY_CATCHUP_RANGE_V2 { return "QUERY_CATCHUP_RANGE_V2" }
+    if msg_type == MSG_CATCHUP_RANGE_RESPONSE_V2 { return "CATCHUP_RANGE_RESPONSE_V2" }
+    if msg_type == MSG_RESOURCE_ATTESTATION { return "RESOURCE_ATTESTATION" }
+    if msg_type == MSG_VOTE_EVIDENCE { return "VOTE_EVIDENCE" }
+    if msg_type == MSG_CONS_ROUND_SYNC { return "CONS_ROUND_SYNC" }
+    if msg_type == MSG_CONS_ROUND_FETCH { return "CONS_ROUND_FETCH" }
+    if msg_type == MSG_EPOCH_BROADCAST { return "EPOCH_BROADCAST" }
+    if msg_type == MSG_RESOURCE_COMPUTE { return "RESOURCE_COMPUTE" }
+    "UNKNOWN"
+}
+
+pub fn encode_frame(f: Frame) -> Vec<u8> fails { FrameError } {
+    let payload_len = f.payload.len()
+    let frame_len = 1 + payload_len
+    if frame_len > MAX_FRAME_SIZE {
+        fail FrameError { msg: "frame_too_large" }
+    }
+    let max_p = max_payload_size(f.msg_type)
+    if payload_len > max_p {
+        fail FrameError { msg: "frame_payload_too_large" }
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + frame_len)
+    out.push_u32_be(frame_len.to_u32())
+    out.push_byte(f.msg_type)
+    out.push_bytes(f.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_frame(raw: [u8]) -> Frame fails { FrameError } {
+    if raw.len() < 5 {
+        fail FrameError { msg: "frame_too_short" }
+    }
+    let r = OceReader.from_bytes(raw)
+    let frame_len = (r.get_u32() catch { OceError { .. } => fail FrameError { msg: "bad_len" } }).to_u64()
+    if frame_len == 0 || frame_len > MAX_FRAME_SIZE {
+        fail FrameError { msg: "frame_len_out_of_range" }
+    }
+    if r.remaining() < frame_len {
+        fail FrameError { msg: "incomplete_frame" }
+    }
+    let msg_type = r.get_u8() catch { OceError { .. } => fail FrameError { msg: "bad_type" } }
+    let payload_len = frame_len - 1
+    if payload_len > max_payload_size(msg_type) {
+        fail FrameError { msg: "frame_payload_too_large" }
+    }
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0..payload_len {
+        payload.push(raw[5 + i])
+    }
+    Frame { msg_type, payload }
+}

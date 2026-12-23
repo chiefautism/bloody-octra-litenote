@@ -1,0 +1,262 @@
+// Octra Lite Node CLI executable in Blood.
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+priv fn cmd_keygen() -> u8 needs { std.sys.Stdio, std.sys.Random } {
+    let seed = std.crypto.ed25519_keygen() catch {
+        std.os.Errno { .. } => {
+            write_line("error: random keygen failed")
+            return 1u8
+        }
+    }
+    let seed_v: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32u64 {
+        seed_v.push(seed[i])
+    }
+    let priv_b64 = std.enc.base64_str(seed_v.view_of(), .Standard)
+    let pub_b64 = pubkey_b64_from_seed(seed)
+    let addr = address_from_seed(seed)
+    write_line("{\"address\":\"$addr\",\"public_key\":\"$pub_b64\",\"private_key\":\"$priv_b64\"}")
+    0u8
+}
+
+priv fn cmd_check_config(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let cfg = load_network_env(path) catch {
+        std.sys.IoError { .. } => {
+            write_line("error: could not read $path")
+            return 1u8
+        }
+        std.Malformed { .. } => {
+            write_line("error: invalid utf-8 in $path")
+            return 1u8
+        }
+    }
+    let bad: u64 = 0
+    for i in 0..cfg.validators.len() {
+        let v = cfg.validators[i]
+        if !verify_address_pubkey(v.address, v.pubkey_b64) {
+            write_line("invalid validator keypair: ${v.address}")
+            bad += 1
+        }
+    }
+    write_line("chain_id=${cfg.chain_id} profile=${cfg.release_profile} checkpoint=${cfg.checkpoint_epoch} validators=${cfg.validators.len()} peers=${cfg.bootstrap_peers.len()} invalid_keys=$bad")
+    if bad > 0 { 1u8 } else { 0u8 }
+}
+
+priv fn cmd_demo() -> u8 needs { std.sys.Stdio } {
+    let cfg = default_config()
+    let node = LiteNode.new(move cfg)
+
+    let alice_seed: [u8; 32] = [0u8; 32]
+    let bob_seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        alice_seed[i] = (i + 1).to_u8()
+        bob_seed[i] = (i + 101).to_u8()
+    }
+    let alice = address_from_seed(alice_seed)
+    let bob = address_from_seed(bob_seed)
+    node.ledger.credit(alice, 500000)
+
+    let tx = Transaction {
+        from: alice.clone()
+        to_: bob.clone()
+        amount: "12345"
+        nonce: 1
+        ou: "2000"
+        timestamp_json: "1700000000.0"
+        signature: ""
+        public_key: .None
+        message: .None
+        op_type: .Standard
+        encrypted_data: .None
+    }
+    let signed = sign_tx(tx, alice_seed) catch {
+        TxError { msg, .. } => {
+            write_line("sign error: $msg")
+            return 1u8
+        }
+    }
+    let tx_hash = node.submit_tx(move signed) catch {
+        TxError { msg, .. } => {
+            write_line("submit error: $msg")
+            return 1u8
+        }
+    }
+    let summary = node.produce_epoch()
+    let status_resp = node.handle_http("GET", "/status", "")
+    let tx_resp = node.handle_http("GET", "/tx/$tx_hash", "")
+    write_line("epoch=${summary.epoch_id} tx_count=${summary.tx_count} state_root=${summary.state_root}")
+    write_line("status: ${status_resp.body}")
+    write_line("tx: ${tx_resp.body}")
+    0u8
+}
+
+priv fn cmd_verify_tx(raw_json: str) -> u8 needs { std.sys.Stdio } {
+    let tx = tx_from_json(raw_json) catch {
+        TxError { code, msg } => {
+            write_line("{\"valid\":false,\"error\":\"$code\",\"message\":\"$msg\"}")
+            return 1u8
+        }
+    }
+    let h = tx_hash(tx) catch {
+        TxError { code, msg } => {
+            write_line("{\"valid\":false,\"error\":\"$code\",\"message\":\"$msg\"}")
+            return 1u8
+        }
+    }
+    check_envelope(tx) catch {
+        TxError { code, msg } => {
+            write_line("{\"valid\":false,\"tx_hash\":\"$h\",\"error\":\"$code\",\"message\":\"$msg\"}")
+            return 1u8
+        }
+    }
+    let min_ou = ou_cost(tx)
+    write_line("{\"valid\":true,\"tx_hash\":\"$h\",\"min_ou\":$min_ou}")
+    0u8
+}
+
+priv fn cmd_p2p_ping(endpoint: str) -> u8 needs { std.sys.Stdio, std.sys.Net } {
+    let addr = std.sys.SocketAddr.parse(endpoint) catch {
+        std.Malformed { .. } => {
+            write_line("error: invalid socket address $endpoint (expected IP:PORT)")
+            return 1u8
+        }
+    }
+    let hello = HelloMessage {
+        chain_id: "octra-devnet-9871-cluster"
+        node_addr: "octBloodClient"
+        pubkey_b64: ""
+        advertise: "127.0.0.1:0"
+        head_epoch: 0
+        proto_version: 4
+    }
+    let ack = p2p_dial_hello(addr, hello) catch {
+        FrameError { msg } => {
+            write_line("p2p frame error: $msg")
+            return 1u8
+        }
+        std.sys.IoError { .. } => {
+            write_line("p2p io error connecting to $endpoint")
+            return 1u8
+        }
+        std.Malformed { .. } => {
+            write_line("p2p malformed utf-8 response")
+            return 1u8
+        }
+        std.json.Bad { .. } => {
+            write_line("p2p invalid json response")
+            return 1u8
+        }
+    }
+    write_line(std.json.encode(ack))
+    0u8
+}
+
+priv fn cmd_sync_verify(manifest_path: str, cfg_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let cfg = load_network_env(cfg_path) catch {
+        std.sys.IoError { .. } => { write_line("error: could not read $cfg_path"); return 1u8 }
+        std.Malformed { .. } => { write_line("error: invalid utf-8 in $cfg_path"); return 1u8 }
+    }
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => { write_line("error: could not read $manifest_path"); return 1u8 }
+        std.Malformed { .. } => { write_line("error: invalid utf-8 in $manifest_path"); return 1u8 }
+    }
+    let m = std.json.decode<StateSyncManifest>(text) catch {
+        std.json.Bad { .. } => { write_line("error: invalid manifest json"); return 1u8 }
+    }
+    verify_manifest_checkpoint(m, cfg) catch {
+        SyncError { msg } => {
+            write_line("{\"valid\":false,\"error\":\"$msg\"}")
+            return 1u8
+        }
+    }
+    write_line("{\"valid\":true,\"epoch_id\":${m.epoch_id},\"chunks\":${m.chunks.len()}}")
+    0u8
+}
+
+priv fn cmd_serve(
+    http_port: u16,
+    cfg_path: Option<str>,
+    data_dir: Option<str>,
+    p2p_port: u16,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let cfg = match cfg_path {
+        .Some(p) => load_network_env(p) catch {
+            std.sys.IoError { .. } => {
+                write_line("error: could not load $p")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                write_line("error: invalid utf-8 in $p")
+                return 1u8
+            }
+        }
+        .None => default_config()
+    }
+    let node = match data_dir {
+        .Some(dir) => LiteNode.open(move cfg, dir) catch {
+            std.sys.IoError { .. } => { write_line("error: io opening data dir $dir"); return 1u8 }
+            std.Malformed { .. } => { write_line("error: malformed data in $dir"); return 1u8 }
+            std.json.Bad { .. } => { write_line("error: corrupt snapshot/wal in $dir"); return 1u8 }
+        }
+        .None => LiteNode.new(move cfg)
+    }
+    serve_node_concurrent(mut node, http_port, p2p_port) catch {
+        std.sys.IoError { .. } => {
+            write_line("error: failed to bind server ports")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            write_line("octra_node (Blood) — usage: octra_node <version|keygen|check-config PATH|verify-tx JSON|p2p-ping IP:PORT|sync-verify MANIFEST ENV|serve [HTTP_PORT] [NETWORK_ENV] [DATA_DIR] [P2P_PORT]|demo>")
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "version" {
+            write_line("octra_node 0.1.0-blood")
+            return 0u8
+        }
+        if cmd == "keygen" {
+            return cmd_keygen()
+        }
+        if cmd == "check-config" && args.len() >= 2 {
+            return cmd_check_config(args[1])
+        }
+        if cmd == "verify-tx" && args.len() >= 2 {
+            return cmd_verify_tx(args[1])
+        }
+        if cmd == "p2p-ping" && args.len() >= 2 {
+            return cmd_p2p_ping(args[1])
+        }
+        if cmd == "sync-verify" && args.len() >= 3 {
+            return cmd_sync_verify(args[1], args[2])
+        }
+        if cmd == "serve" {
+            let http_port: u16 = if args.len() >= 2 { (std.num.parse_u64(args[1]) ?? 8080).to_u16() } else { 8080u16 }
+            let cfg_path: Option<str> = if args.len() >= 3 && args[2] != "-" { .Some(args[2].clone()) } else { .None }
+            let data_dir: Option<str> = if args.len() >= 4 && args[3] != "-" { .Some(args[3].clone()) } else { .None }
+            let p2p_port: u16 = if args.len() >= 5 { (std.num.parse_u64(args[4]) ?? 0).to_u16() } else { 0u16 }
+            return cmd_serve(http_port, cfg_path, data_dir, p2p_port)
+        }
+        if cmd == "demo" {
+            return cmd_demo()
+        }
+        write_line("unknown command: $cmd")
+        1u8
+    }
+}

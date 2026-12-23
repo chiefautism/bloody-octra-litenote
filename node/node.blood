@@ -1,0 +1,180 @@
+// Octra LiteNode runtime and JSON API router.
+
+@derive(std.Json)
+pub struct NodeStatus {
+    pub chain_id: str
+    pub release_profile: str
+    pub head_epoch: u64
+    pub state_root: str
+    pub txid_hi: u64
+    pub mempool_size: u64
+    pub peer_count: u64
+    pub validator_count: u64
+}
+
+@derive(std.Json)
+pub struct RpcResponse {
+    pub status: u64
+    pub body: str
+}
+
+pub struct LiteNode {
+    pub config: NetworkConfig
+    pub ledger: Ledger
+    pub mempool: Mempool
+    pub peers: PeerRegistry
+    pub tx_seen: TxSeen
+    pub data_dir: Option<str>
+    pub wal_records: Vec<WalRecord>
+}
+
+pub fn LiteNode.new(move config: NetworkConfig) -> LiteNode {
+    let peers = PeerRegistry.new()
+    for i in 0..config.bootstrap_peers.len() {
+        let ep = config.bootstrap_peers[i].clone()
+        peers.upsert(PeerRecord {
+            endpoint: move ep
+            address: ""
+            last_seen_epoch: 0
+            score: 100
+        })
+    }
+    LiteNode {
+        config: move config
+        ledger: Ledger.new()
+        mempool: Mempool.new()
+        peers: move peers
+        tx_seen: TxSeen.with_cap(10000)
+        data_dir: .None
+        wal_records: []
+    }
+}
+
+pub fn LiteNode.open(move config: NetworkConfig, data_dir: str) -> LiteNode needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let loaded = open_durable_ledger(data_dir)?
+    let node = LiteNode.new(move config)
+    node.ledger = move loaded.ledger
+    node.wal_records = move loaded.wal_records
+    node.data_dir = .Some(data_dir.clone())
+    node
+}
+
+pub fn LiteNode.status(n: LiteNode) -> NodeStatus {
+    NodeStatus {
+        chain_id: n.config.chain_id.clone()
+        release_profile: n.config.release_profile.clone()
+        head_epoch: n.ledger.head_epoch
+        state_root: std.enc.hex_32(n.ledger.state_root())
+        txid_hi: n.ledger.txid_hi
+        mempool_size: n.mempool.len()
+        peer_count: n.peers.len()
+        validator_count: n.config.validators.len()
+    }
+}
+
+pub fn LiteNode.submit_tx(mut n: LiteNode, move tx: Transaction) -> str fails { TxError } {
+    check_envelope(tx)?
+    let h = n.mempool.insert(move tx)?
+    let _ = n.tx_seen.mark_if_new(h)
+    h
+}
+
+pub fn LiteNode.produce_epoch(mut n: LiteNode) -> EpochSummary {
+    let batch = n.mempool.drain_batch(n.config.proposal_max_txs, n.config.proposal_max_ou)
+    let applied: u64 = 0
+    for i in 0..batch.len() {
+        let ok = try {
+            let _ = n.ledger.apply_tx(batch[i])?
+            true
+        } catch { LedgerError { .. } => false }
+        if ok {
+            applied += 1
+        }
+    }
+    n.ledger.commit_epoch(applied)
+}
+
+pub fn LiteNode.produce_epoch_durable(mut n: LiteNode) -> EpochSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let batch = n.mempool.drain_batch(n.config.proposal_max_txs, n.config.proposal_max_ou)
+    let applied: u64 = 0
+    for i in 0..batch.len() {
+        let ok = try {
+            let _ = n.ledger.apply_tx(batch[i])?
+            true
+        } catch { LedgerError { .. } => false }
+        if ok {
+            applied += 1
+        }
+    }
+    match n.data_dir {
+        .Some(dir) => persist_epoch_durable(mut n.ledger, mut n.wal_records, dir, applied)?
+        .None => n.ledger.commit_epoch(applied)
+    }
+}
+
+pub fn LiteNode.handle_http(mut n: LiteNode, method: str, path: str, body: str) -> RpcResponse {
+    if method == "GET" && path == "/health" {
+        return RpcResponse { status: 200, body: "{\"ok\":true}" }
+    }
+    if method == "GET" && path == "/status" {
+        return RpcResponse { status: 200, body: std.json.encode(n.status()) }
+    }
+    if method == "GET" && path == "/peers" {
+        return RpcResponse { status: 200, body: std.json.encode(n.peers.endpoints()) }
+    }
+    if method == "GET" && path == "/validators" {
+        let addrs: Vec<str> = Vec.with_capacity(n.config.validators.len())
+        for i in 0..n.config.validators.len() {
+            addrs.push(n.config.validators[i].address.clone())
+        }
+        return RpcResponse { status: 200, body: std.json.encode(addrs) }
+    }
+    if method == "GET" && path == "/epoch/latest" {
+        if n.ledger.epochs.len() == 0 {
+            return RpcResponse { status: 200, body: "{\"epoch_id\":0,\"state_root\":\"\",\"tx_count\":0,\"txid_hi\":0}" }
+        }
+        let last = n.ledger.epochs[n.ledger.epochs.len() - 1]
+        return RpcResponse { status: 200, body: std.json.encode(last) }
+    }
+    if method == "GET" && path.starts_with("/balance/") {
+        let addr = path[9..path.len()].clone()
+        let acc = n.ledger.get_account(addr)
+        return RpcResponse { status: 200, body: std.json.encode(acc) }
+    }
+    if method == "GET" && path.starts_with("/tx/") {
+        let h = path[4..path.len()].clone()
+        match n.ledger.tx_archive.lookup(h) {
+            .Some(ep) => return RpcResponse { status: 200, body: "{\"tx_hash\":\"$h\",\"epoch\":$ep,\"status\":\"confirmed\"}" }
+            .None => return RpcResponse { status: 404, body: "{\"error\":\"tx_not_found\"}" }
+        }
+    }
+    if method == "POST" && path == "/send-tx" {
+        let tx = tx_from_json(body) catch {
+            TxError { code, msg } => return RpcResponse { status: 400, body: "{\"error\":\"$code\",\"message\":\"$msg\"}" }
+        }
+        let h = n.submit_tx(move tx) catch {
+            TxError { code, msg } => return RpcResponse { status: 400, body: "{\"error\":\"$code\",\"message\":\"$msg\"}" }
+        }
+        return RpcResponse { status: 200, body: "{\"tx_hash\":\"$h\",\"status\":\"queued\"}" }
+    }
+    if method == "POST" && path == "/epoch/produce" {
+        let summary = n.produce_epoch()
+        return RpcResponse { status: 200, body: std.json.encode(summary) }
+    }
+    if method == "POST" && path.starts_with("/faucet/") {
+        let rest = path[8..path.len()].clone()
+        let slash = rest.find("/") catch {
+            NotFound { .. } => return RpcResponse { status: 400, body: "{\"error\":\"expected /faucet/<addr>/<amount>\"}" }
+        }
+        let addr = rest[0..slash].clone()
+        let amt_str = rest[slash + 1..rest.len()].clone()
+        let amt = std.num.parse_u64(amt_str) ?? 0
+        if amt == 0 {
+            return RpcResponse { status: 400, body: "{\"error\":\"invalid_amount\"}" }
+        }
+        n.ledger.credit(addr, amt)
+        let acc = n.ledger.get_account(addr)
+        return RpcResponse { status: 200, body: std.json.encode(acc) }
+    }
+    RpcResponse { status: 404, body: "{\"error\":\"not_found\"}" }
+}

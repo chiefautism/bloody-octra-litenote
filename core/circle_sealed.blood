@@ -1,0 +1,83 @@
+// Octra Circle sealed digest matching lib/core/circle_sealed.ml
+// and verified against test/vectors/sealed_digest.json.
+
+pub fn sealed_salt_bytes(circle_id: str, key_id: str, escape_del: bool) -> Vec<u8> {
+    let opts = std.json.PutStrOptions { escape_del, escape_non_ascii: false }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\"octra:circle:sealed_digest\",")
+    std.json.push_str_with(mut out, circle_id, opts)
+    out.push_byte(',')
+    std.json.push_str_with(mut out, key_id, opts)
+    out.push_byte(']')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hmac_sha256_raw(key: [u8], msg: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(msg)
+    m.finish()
+}
+
+pub fn pbkdf2_hmac_sha256_block1(passphrase: [u8], salt: [u8], iterations: u64) -> [u8; 32] {
+    let init = std.bytes.Bytes.with_capacity(salt.len() + 4)
+    init.push_bytes(salt)
+    init.push_u32_be(1u32)
+    let u = hmac_sha256_raw(passphrase, init.view_of())
+    let acc = u
+    let mut_iter = iterations
+    if mut_iter <= 1 {
+        return acc
+    }
+    for _ in 1..mut_iter {
+        u = hmac_sha256_raw(passphrase, u)
+        for i in 0..32u64 {
+            acc[i] = acc[i] ^ u[i]
+        }
+    }
+    acc
+}
+
+pub fn sealed_digest_with_escape(
+    circle_id: str,
+    key_id: str,
+    passphrase: str,
+    plaintext: [u8],
+    escape_del: bool,
+) -> str {
+    let salt = sealed_salt_bytes(circle_id, key_id, escape_del)
+    let pass_bytes = std.bytes.of_str(passphrase)
+    let key = pbkdf2_hmac_sha256_block1(pass_bytes.view_of(), salt.view_of(), 120000)
+    let mac = hmac_sha256_raw(key, plaintext)
+    std.enc.hex_32(mac)
+}
+
+pub fn sealed_digest(circle_id: str, key_id: str, passphrase: str, plaintext: [u8]) -> str {
+    sealed_digest_with_escape(circle_id, key_id, passphrase, plaintext, true)
+}
+
+pub fn sealed_plaintext_digest(plaintext: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(plaintext))
+}
+
+pub fn sealed_matches_digest(
+    circle_id: str,
+    key_id: str,
+    passphrase: str,
+    expected: str,
+    plaintext: [u8],
+) -> bool {
+    if expected.len() != 64 || !std.enc.is_lower_hex(expected) {
+        return false
+    }
+    if expected == sealed_plaintext_digest(plaintext) {
+        return true
+    }
+    if expected == sealed_digest(circle_id, key_id, passphrase, plaintext) {
+        return true
+    }
+    let has_del = circle_id.contains("\u{007f}") || key_id.contains("\u{007f}")
+    if has_del && expected == sealed_digest_with_escape(circle_id, key_id, passphrase, plaintext, false) {
+        return true
+    }
+    false
+}

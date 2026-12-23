@@ -1,0 +1,73 @@
+// End-to-end BFT consensus & quorum certificate validation tests.
+
+priv fn make_seed(k: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = k + i.to_u8()
+    }
+    s
+}
+
+priv fn make_validator(k: u8, stake: u64) -> (ValidatorInfo, [u8; 32]) {
+    let seed = make_seed(k)
+    let pk = std.crypto.ed25519_public(seed)
+    let addr = address_from_seed(seed)
+    (ValidatorInfo { address: addr, pubkey: pk, stake }, seed)
+}
+
+test "4-validator bft round produces valid commit certificate" {
+    let (v1, s1) = make_validator(1u8, 100)
+    let (v2, s2) = make_validator(2u8, 100)
+    let (v3, s3) = make_validator(3u8, 100)
+    let (v4, _s4) = make_validator(4u8, 100)
+
+    let creator = v1.address.clone()
+    let a1 = v1.address.clone()
+    let a2 = v2.address.clone()
+    let a3 = v3.address.clone()
+
+    let vs = ValidatorSet.new([move v1, move v2, move v3, move v4])
+    let policy = QuorumPolicy { count_epoch: 0, stake_epoch: .Some(10), round_epoch: .None }
+    let eng = ConsensusEngine.new("octra-test", 10, policy, move vs)
+
+    let header = EpochHeader {
+        proto_version: PROTO_VERSION_CURRENT
+        chain_id: "octra-test"
+        epoch_id: 10
+        prev_state_root: nil_hash()
+        tx_list_hash: tx_list_hash([])
+        receipt_root: receipt_root([])
+        proposed_state_root: hash("state", std.bytes.of_str("epoch10").view_of())
+        parent_commit_hash: nil_hash()
+        creator_addr: creator
+        txid_hi: 42
+        ts_bits: 0
+    }
+    let pid = proposal_id(header)
+    assert eng.on_proposal(move header)
+    assert eng.step == .Prevote
+
+    let pv1 = sign_vote(Vote { chain_id: "octra-test", epoch_id: 10, round: 0, vote_type: .Prevote, proposal_id: pid, validator: a1.clone(), signature: [0u8; 64] }, s1)
+    let pv2 = sign_vote(Vote { chain_id: "octra-test", epoch_id: 10, round: 0, vote_type: .Prevote, proposal_id: pid, validator: a2.clone(), signature: [0u8; 64] }, s2)
+    let pv3 = sign_vote(Vote { chain_id: "octra-test", epoch_id: 10, round: 0, vote_type: .Prevote, proposal_id: pid, validator: a3.clone(), signature: [0u8; 64] }, s3)
+    assert eng.on_vote(move pv1)
+    assert eng.on_vote(move pv2)
+    assert eng.step == .Prevote
+    assert eng.on_vote(move pv3)
+    assert eng.step == .Precommit
+
+    let pc1 = sign_vote(Vote { chain_id: "octra-test", epoch_id: 10, round: 0, vote_type: .Precommit, proposal_id: pid, validator: a1.clone(), signature: [0u8; 64] }, s1)
+    let pc2 = sign_vote(Vote { chain_id: "octra-test", epoch_id: 10, round: 0, vote_type: .Precommit, proposal_id: pid, validator: a2.clone(), signature: [0u8; 64] }, s2)
+    let pc3 = sign_vote(Vote { chain_id: "octra-test", epoch_id: 10, round: 0, vote_type: .Precommit, proposal_id: pid, validator: a3.clone(), signature: [0u8; 64] }, s3)
+    assert eng.on_vote(move pc1)
+    assert eng.on_vote(move pc2)
+    assert eng.on_vote(move pc3)
+    assert eng.step == .Committed
+
+    let cert = match eng.build_certificate() {
+        .Some(c) => c
+        .None => { assert false; return }
+    }
+    let verdict = validate_certificate(policy, "octra-test", eng.validator_set, cert)
+    assert verdict == .Valid
+}

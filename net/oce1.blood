@@ -1,0 +1,199 @@
+// OCE1 big-endian binary codec matching net/oce1.ml.
+
+pub struct OceError {
+    pub msg: str
+}
+
+pub struct OceWriter {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn OceWriter.new() -> OceWriter {
+    OceWriter { buf: std.bytes.Bytes.new() }
+}
+
+pub fn OceWriter.put_u8(mut w: OceWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn OceWriter.put_u16(mut w: OceWriter, v: u16) {
+    w.buf.push_u16_be(v)
+}
+
+pub fn OceWriter.put_u32(mut w: OceWriter, v: u32) {
+    w.buf.push_u32_be(v)
+}
+
+pub fn OceWriter.put_u64(mut w: OceWriter, v: u64) {
+    w.buf.push_u64_be(v)
+}
+
+pub fn OceWriter.put_bool(mut w: OceWriter, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn OceWriter.put_raw(mut w: OceWriter, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn OceWriter.put_bytes(mut w: OceWriter, data: [u8]) {
+    w.buf.push_u32_be(data.len().to_u32())
+    w.buf.push_bytes(data)
+}
+
+pub fn OceWriter.put_str(mut w: OceWriter, s: str) {
+    let b = std.bytes.of_str(s)
+    w.put_bytes(b.view_of())
+}
+
+pub fn OceWriter.put_hash32(mut w: OceWriter, h: [u8; 32]) {
+    w.buf.push_bytes(h)
+}
+
+pub fn OceWriter.put_sig64(mut w: OceWriter, sig: [u8; 64]) {
+    w.buf.push_bytes(sig)
+}
+
+pub fn OceWriter.put_opt_u32(mut w: OceWriter, opt: Option<u32>) {
+    match opt {
+        .None => w.put_u8(0u8)
+        .Some(v) => {
+            w.put_u8(1u8)
+            w.put_u32(v)
+        }
+    }
+}
+
+pub fn OceWriter.put_opt_hash32(mut w: OceWriter, opt: Option<[u8; 32]>) {
+    match opt {
+        .None => w.put_u8(0u8)
+        .Some(h) => {
+            w.put_u8(1u8)
+            w.put_hash32(h)
+        }
+    }
+}
+
+pub fn OceWriter.put_str_list(mut w: OceWriter, items: Vec<str>) {
+    w.put_u32(items.len().to_u32())
+    for i in 0..items.len() {
+        w.put_str(items[i])
+    }
+}
+
+pub fn OceWriter.put_hash32_list(mut w: OceWriter, items: Vec<[u8; 32]>) {
+    w.put_u32(items.len().to_u32())
+    for i in 0..items.len() {
+        w.put_hash32(items[i])
+    }
+}
+
+pub fn OceWriter.as_bytes(w: OceWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+pub struct OceReader {
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+pub fn OceReader.from_bytes(src: [u8]) -> OceReader {
+    let v: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        v.push(src[i])
+    }
+    OceReader { data: v, pos: 0 }
+}
+
+pub fn OceReader.remaining(r: OceReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+priv fn check_len(r: OceReader, n: u64) fails { OceError } {
+    if r.remaining() < n {
+        fail OceError { msg: "OCE1: truncated input" }
+    }
+}
+
+pub fn OceReader.get_u8(mut r: OceReader) -> u8 fails { OceError } {
+    check_len(r, 1)?
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+pub fn OceReader.get_u16(mut r: OceReader) -> u16 fails { OceError } {
+    check_len(r, 2)?
+    let b0 = r.data[r.pos].to_u16()
+    let b1 = r.data[r.pos + 1].to_u16()
+    r.pos += 2
+    (b0 << 8) | b1
+}
+
+pub fn OceReader.get_u32(mut r: OceReader) -> u32 fails { OceError } {
+    check_len(r, 4)?
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1].to_u32()
+    let b2 = r.data[r.pos + 2].to_u32()
+    let b3 = r.data[r.pos + 3].to_u32()
+    r.pos += 4
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn OceReader.get_u64(mut r: OceReader) -> u64 fails { OceError } {
+    check_len(r, 8)?
+    let v: u64 = 0
+    for i in 0..8u64 {
+        v = (v << 8) | r.data[r.pos + i].to_u64()
+    }
+    r.pos += 8
+    v
+}
+
+pub fn OceReader.get_bool(mut r: OceReader) -> bool fails { OceError } {
+    let b = r.get_u8()?
+    if b == 0u8 { return false }
+    if b == 1u8 { return true }
+    fail OceError { msg: "OCE1: bad bool tag" }
+}
+
+pub fn OceReader.get_bytes_limited(mut r: OceReader, max: u64) -> Vec<u8> fails { OceError } {
+    let len = r.get_u32()?.to_u64()
+    if len > max {
+        fail OceError { msg: "OCE1: bytes len out of range" }
+    }
+    check_len(r, len)?
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(r.data[r.pos + i])
+    }
+    r.pos += len
+    out
+}
+
+pub fn OceReader.get_str(mut r: OceReader) -> str fails { OceError } {
+    let b = r.get_bytes_limited(10000000)?
+    std.text.from_utf8(b) catch {
+        std.Malformed { .. } => fail OceError { msg: "OCE1: invalid utf8 string" }
+    }
+}
+
+pub fn OceReader.get_hash32(mut r: OceReader) -> [u8; 32] fails { OceError } {
+    check_len(r, 32)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = r.data[r.pos + i]
+    }
+    r.pos += 32
+    out
+}
+
+pub fn OceReader.get_sig64(mut r: OceReader) -> [u8; 64] fails { OceError } {
+    check_len(r, 64)?
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        out[i] = r.data[r.pos + i]
+    }
+    r.pos += 64
+    out
+}

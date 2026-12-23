@@ -1,0 +1,91 @@
+// Tests for octra_storage: ledger, snapshot persistence (MemFs), WAL recovery, and state sync.
+
+test "ledger apply_tx, state_root, and MemFs snapshot" {
+    provide { std.sys.MemFs } {
+        let ledger = Ledger.new()
+        ledger.credit("octAlice", 100000)
+
+        let tx = Transaction {
+            from: "octAlice"
+            to_: "octBob"
+            amount: "25000"
+            nonce: 1
+            ou: "1000"
+            timestamp_json: "1700000000.0"
+            signature: "sig"
+            public_key: .None
+            message: .None
+            op_type: .Standard
+            encrypted_data: .None
+        }
+        let txid = ledger.apply_tx(tx)?
+        assert txid.len() == 64
+        assert ledger.get_account("octAlice").balance == 74000
+        assert ledger.get_account("octAlice").nonce == 1
+        assert ledger.get_account("octBob").balance == 25000
+
+        let summary = ledger.commit_epoch(1)
+        assert summary.epoch_id == 1
+        assert summary.tx_count == 1
+
+        ledger.save_snapshot("snap.json")?
+        let loaded = Ledger.load_snapshot("snap.json")?
+        assert loaded.head_epoch == 1
+        assert loaded.get_account("octBob").balance == 25000
+        assert std.enc.hex_32(loaded.state_root()) == summary.state_root
+    }
+}
+
+test "wal crash recovery detection under MemFs" {
+    provide { std.sys.MemFs } {
+        let recs: Vec<WalRecord> = [
+            WalRecord { phase: "begin", epoch_id: 1, state_root: "aa" },
+            WalRecord { phase: "commit", epoch_id: 1, state_root: "aa" },
+            WalRecord { phase: "begin", epoch_id: 2, state_root: "bb" },
+        ]
+        wal_write("node.wal", recs)?
+        let read_back = wal_read("node.wal")?
+        assert read_back.len() == 3
+        assert wal_check_recovery(read_back) == .NeedsRecovery(2)
+    }
+}
+
+test "state sync manifest and chunk verification" {
+    let payload = std.bytes.of_str("octra-state-chunk-0")
+    let hash_hex = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+    let chunk = SyncChunk { index: 0, sha256_hex: hash_hex, size_bytes: payload.len() }
+    assert verify_chunk_bytes(chunk, payload.view_of())
+
+    let cfg = default_config()
+    cfg.checkpoint_epoch = 100
+    cfg.checkpoint_state_root = "ab602f2a1956a9df087106a686ea36e654c819e62321ae6b4ed3cf61107676ee"
+
+    let m = StateSyncManifest {
+        chain_id: cfg.chain_id.clone()
+        epoch_id: 100
+        state_root: cfg.checkpoint_state_root.clone()
+        txid_hi: 500
+        exporter_addr: "oct6wMiXWiH5SKkfpXC9RvGEBTyPPMN9NgQxVWPDwjhmtcZ"
+        chunks: [move chunk]
+    }
+    verify_manifest_checkpoint(m, cfg)?
+}
+
+test "durable ledger persists across restarts under MemFs" {
+    provide { std.sys.MemFs } {
+        let loaded1 = open_durable_ledger("/data/octra")?
+        assert loaded1.wal_status == .Clean
+        let ledger = loaded1.ledger
+        let wal = loaded1.wal_records
+        ledger.credit("octAlice", 50000)
+        let s1 = persist_epoch_durable(mut ledger, mut wal, "/data/octra", 0)?
+        assert s1.epoch_id == 1
+
+        // Simulate restart: reopen from the same data_dir
+        let loaded2 = open_durable_ledger("/data/octra")?
+        assert loaded2.wal_status == .Clean
+        assert loaded2.ledger.head_epoch == 1
+        assert loaded2.ledger.get_account("octAlice").balance == 50000
+        assert std.enc.hex_32(loaded2.ledger.state_root()) == s1.state_root
+    }
+}

@@ -1,0 +1,72 @@
+// Quorum policy matching lib/consensus/c_quorum_policy.ml.
+
+@derive(Copy, Eq, Show)
+pub enum QuorumRule {
+    Prior
+    Capped
+    Stake
+}
+
+@derive(Copy)
+pub struct QuorumPolicy {
+    pub count_epoch: u64
+    pub stake_epoch: Option<u64>
+    pub round_epoch: Option<u64>
+}
+
+pub fn policy_for_chain(chain_id: str) -> QuorumPolicy {
+    if chain_id == "octra-devnet-9871-cluster" {
+        return QuorumPolicy {
+            count_epoch: 1306547
+            stake_epoch: .Some(1737333)
+            round_epoch: .Some(1740000)
+        }
+    }
+    QuorumPolicy {
+        count_epoch: 0
+        stake_epoch: .None
+        round_epoch: .None
+    }
+}
+
+pub fn select_rule(policy: QuorumPolicy, epoch_id: u64) -> QuorumRule {
+    if epoch_id < policy.count_epoch {
+        return .Prior
+    }
+    match policy.stake_epoch {
+        .Some(se) => if epoch_id >= se { .Stake } else { .Capped }
+        .None => .Capped
+    }
+}
+
+pub fn has_quorum(policy: QuorumPolicy, epoch_id: u64, vs: ValidatorSet, signers: Vec<str>) -> bool {
+    let n = vs.validators.len()
+    if n == 0 {
+        return false
+    }
+    let rule = select_rule(policy, epoch_id)
+    match rule {
+        .Stake => {
+            let total = vs.total_stake()
+            if total == 0 {
+                return false
+            }
+            let voted: u64 = 0
+            for i in 0..signers.len() {
+                if vs.find(signers[i]) is .Some(v) {
+                    voted += v.stake
+                }
+            }
+            voted * 3 > total * 2
+        }
+        _ => {
+            let count: u64 = 0
+            for i in 0..signers.len() {
+                if vs.is_validator(signers[i]) {
+                    count += 1
+                }
+            }
+            count * 3 > n * 2
+        }
+    }
+}

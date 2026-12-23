@@ -1,0 +1,59 @@
+// Write-Ahead Log (WAL) for durable epoch commits and crash recovery.
+
+@derive(std.Json, Eq, Show)
+pub struct WalRecord {
+    pub phase: str
+    pub epoch_id: u64
+    pub state_root: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum WalStatus {
+    Clean
+    NeedsRecovery(u64)
+}
+
+pub fn wal_write(path: str, records: Vec<WalRecord>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..records.len() {
+        out.push_str(std.json.encode(records[i]))
+        out.push_byte('\n')
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+pub fn wal_read(path: str) -> Vec<WalRecord> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? {
+        return []
+    }
+    let text = std.sys.Fs.read_text(path)?
+    let lines = text.lines()
+    let out: Vec<WalRecord> = []
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 {
+            out.push(std.json.decode<WalRecord>(line)?)
+        }
+    }
+    out
+}
+
+pub fn wal_check_recovery(records: Vec<WalRecord>) -> WalStatus {
+    let open_epoch: Option<u64> = .None
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.phase == "begin" {
+            open_epoch = .Some(r.epoch_id)
+        } else if r.phase == "commit" || r.phase == "abort" {
+            if open_epoch is .Some(e) {
+                if e == r.epoch_id {
+                    open_epoch = .None
+                }
+            }
+        }
+    }
+    match open_epoch {
+        .Some(e) => .NeedsRecovery(e)
+        .None => .Clean
+    }
+}

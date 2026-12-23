@@ -1,0 +1,63 @@
+// Durable data-dir store combining snapshot.json and node.wal with crash recovery.
+
+pub struct DurableLoadResult {
+    pub ledger: Ledger
+    pub wal_status: WalStatus
+    pub wal_records: Vec<WalRecord>
+}
+
+pub fn snapshot_path(data_dir: str) -> str {
+    std.path.join(data_dir, "snapshot.json")
+}
+
+pub fn wal_path(data_dir: str) -> str {
+    std.path.join(data_dir, "node.wal")
+}
+
+pub fn open_durable_ledger(data_dir: str) -> DurableLoadResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(data_dir)? {
+        std.sys.Fs.make_dir_all(data_dir)?
+    }
+    let sp = snapshot_path(data_dir)
+    let wp = wal_path(data_dir)
+    let ledger = if std.sys.Fs.exists(sp)? {
+        Ledger.load_snapshot(sp)?
+    } else {
+        Ledger.new()
+    }
+    let records = wal_read(wp)?
+    let status = wal_check_recovery(records)
+    DurableLoadResult {
+        ledger: move ledger
+        wal_status: status
+        wal_records: move records
+    }
+}
+
+pub fn persist_epoch_durable(
+    mut ledger: Ledger,
+    mut wal_records: Vec<WalRecord>,
+    data_dir: str,
+    tx_count: u64,
+) -> EpochSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next_epoch = ledger.head_epoch + 1
+    let wp = wal_path(data_dir)
+    let sp = snapshot_path(data_dir)
+
+    // 1. WAL begin
+    wal_records.push(WalRecord { phase: "begin", epoch_id: next_epoch, state_root: "" })
+    wal_write(wp, wal_records)?
+
+    // 2. Commit in memory + write snapshot
+    let summary = ledger.commit_epoch(tx_count)
+    ledger.save_snapshot(sp)?
+
+    // 3. WAL commit
+    wal_records.push(WalRecord {
+        phase: "commit"
+        epoch_id: summary.epoch_id
+        state_root: summary.state_root.clone()
+    })
+    wal_write(wp, wal_records)?
+    summary
+}

@@ -1,0 +1,55 @@
+// State-sync manifest and checkpoint verification.
+
+@derive(std.Json, Eq, Show)
+pub struct SyncChunk {
+    pub index: u64
+    pub sha256_hex: str
+    pub size_bytes: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StateSyncManifest {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub state_root: str
+    pub txid_hi: u64
+    pub exporter_addr: str
+    pub chunks: Vec<SyncChunk>
+}
+
+pub struct SyncError {
+    pub msg: str
+}
+
+pub fn verify_manifest_checkpoint(m: StateSyncManifest, cfg: NetworkConfig) fails { SyncError } {
+    if m.chain_id != cfg.chain_id {
+        fail SyncError { msg: "manifest chain_id mismatch" }
+    }
+    if cfg.checkpoint_epoch > 0 && m.epoch_id < cfg.checkpoint_epoch {
+        fail SyncError { msg: "manifest epoch older than checkpoint" }
+    }
+    if m.epoch_id == cfg.checkpoint_epoch && cfg.checkpoint_state_root.len() > 0 {
+        if m.state_root != cfg.checkpoint_state_root {
+            fail SyncError { msg: "manifest state_root mismatches checkpoint" }
+        }
+    }
+    if m.chunks.len() == 0 {
+        fail SyncError { msg: "manifest has no chunks" }
+    }
+    for i in 0..m.chunks.len() {
+        if m.chunks[i].index != i {
+            fail SyncError { msg: "manifest chunk index out of order" }
+        }
+        if m.chunks[i].sha256_hex.len() != 64 {
+            fail SyncError { msg: "manifest chunk sha256 invalid length" }
+        }
+    }
+}
+
+pub fn verify_chunk_bytes(chunk: SyncChunk, data: [u8]) -> bool {
+    if data.len() != chunk.size_bytes {
+        return false
+    }
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest) == chunk.sha256_hex
+}

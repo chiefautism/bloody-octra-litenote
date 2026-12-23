@@ -1,0 +1,76 @@
+// Peer registry, handshake message, and tx gossip deduplication.
+
+@derive(std.Json, Eq, Show)
+pub struct HelloMessage {
+    pub chain_id: str
+    pub node_addr: str
+    pub pubkey_b64: str
+    pub advertise: str
+    pub head_epoch: u64
+    pub proto_version: u64
+}
+
+@derive(std.Json)
+pub struct PeerRecord {
+    pub endpoint: str
+    pub address: str
+    pub last_seen_epoch: u64
+    pub score: i64
+}
+
+pub struct PeerRegistry {
+    pub peers: Map<str, PeerRecord>
+}
+
+pub fn PeerRegistry.new() -> PeerRegistry {
+    PeerRegistry { peers: Map.new() }
+}
+
+pub fn PeerRegistry.upsert(mut reg: PeerRegistry, move rec: PeerRecord) {
+    let key = rec.endpoint.clone()
+    reg.peers.insert(move key, move rec)
+}
+
+pub fn PeerRegistry.len(reg: PeerRegistry) -> u64 {
+    reg.peers.len()
+}
+
+pub fn PeerRegistry.endpoints(reg: PeerRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = reg.peers.keys_view()
+    for i in 0..keys.len() {
+        out.push(keys[i].clone())
+    }
+    out
+}
+
+pub struct TxSeen {
+    pub seen: Set<str>
+    pub order: Vec<str>
+    pub cap: u64
+}
+
+pub fn TxSeen.with_cap(cap: u64) -> TxSeen {
+    TxSeen { seen: Set.new(), order: [], cap }
+}
+
+pub fn TxSeen.mark_if_new(mut t: TxSeen, tx_hash: str) -> bool {
+    if t.seen.contains(tx_hash) {
+        return false
+    }
+    if t.cap > 0 && t.order.len() >= t.cap {
+        let next_seen: Set<str> = Set.new()
+        let next_order: Vec<str> = []
+        let keep_from = t.order.len() / 2
+        for i in keep_from..t.order.len() {
+            let h = t.order[i].clone()
+            let _ = next_seen.insert(h.clone())
+            next_order.push(move h)
+        }
+        t.seen = move next_seen
+        t.order = move next_order
+    }
+    let _ = t.seen.insert(tx_hash.clone())
+    t.order.push(tx_hash.clone())
+    true
+}
