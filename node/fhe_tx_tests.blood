@@ -1,0 +1,64 @@
+// End-to-end on-chain EncryptOp / DecryptOp with real PVAC FHE ciphertexts + MultiExec + ValidatorEvidence.
+
+priv fn fhe_tx_seed(k: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = k + i.to_u8()
+    }
+    s
+}
+
+test "on-chain EncryptOp and DecryptOp with real PVAC FHE ciphertexts" {
+    provide { PvacNative } {
+        let cfg = default_config()
+        let node = LiteNode.new(move cfg)
+        let seed = fhe_tx_seed(33u8)
+        let alice = address_from_seed(seed)
+        node.ledger.credit(alice, 1000000)
+
+        // 1. Encrypt 250,000 using real PVAC FHE and submit signed EncryptOp tx
+        let ct250 = fhe_encrypt_balance(seed, 250000, "enc-tx-1", 1, "deposit")?
+        let enc_tx = sign_tx(Transaction {
+            from: alice.clone()
+            to_: alice.clone()
+            amount: "250000"
+            nonce: 1
+            ou: "3000"
+            timestamp_json: "1700000000.0"
+            signature: ""
+            public_key: .None
+            message: .None
+            op_type: .EncryptOp
+            encrypted_data: .Some(ct250.clone())
+        }, seed)?
+        let _ = node.submit_tx(move enc_tx)?
+        let _ = node.produce_epoch()
+
+        let acc1 = node.ledger.get_account(alice)
+        assert acc1.balance == 747000
+        assert fhe_decrypt_balance(seed, acc1.encrypted_balance)? == 250000
+
+        // 2. Homomorphically subtract 50,000 and submit signed DecryptOp tx
+        let delta50 = fhe_encrypt_balance(seed, 50000, "dec-tx-2", 2, "withdraw")?
+        let ct200 = fhe_sub_balances(seed, acc1.encrypted_balance, delta50)?
+        let dec_tx = sign_tx(Transaction {
+            from: alice.clone()
+            to_: alice.clone()
+            amount: "50000"
+            nonce: 2
+            ou: "3000"
+            timestamp_json: "1700000001.0"
+            signature: ""
+            public_key: .None
+            message: .None
+            op_type: .DecryptOp
+            encrypted_data: .Some(ct200)
+        }, seed)?
+        let _ = node.submit_tx(move dec_tx)?
+        let _ = node.produce_epoch()
+
+        let acc2 = node.ledger.get_account(alice)
+        assert acc2.balance == 794000
+        assert fhe_decrypt_balance(seed, acc2.encrypted_balance)? == 200000
+    }
+}

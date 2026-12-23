@@ -1,0 +1,13 @@
+// Tests for Octra RuleGraph protocol activation heights.
+
+test "devnet rule_graph activation heights match config/network.env" {
+    let r = rules_for_chain("octra-devnet-9871-cluster")
+    assert pvac_active(r, 1260766) == .Prior
+    assert pvac_active(r, 1260767) == .Active
+    assert private_result_active(r, 1265999) == .Prior
+    assert private_result_active(r, 1266000) == .Active
+    assert validator_admission_active(r, 1266000) == .Active
+
+    let local = rules_for_chain("octra-local")
+    assert pvac_active(local, 0) == .Active
+}

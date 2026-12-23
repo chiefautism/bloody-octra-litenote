@@ -170,6 +170,86 @@ priv fn execute_tx_on_node(mut n: LiteNode, tx: Transaction) -> u64 fails { Ledg
             n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
             fee
         }
+        .MultiExec => {
+            let batch_msg = match tx.message { .Some(m) => m.clone(), .None => "" }
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee { fail LedgerError { msg: "insufficient balance for multi_exec fee" } }
+            let lines = batch_msg.lines()
+            if lines.len() == 0 || lines.len() > 8 {
+                fail LedgerError { msg: "multi_exec call count out of range (1..8)" }
+            }
+            let remaining_gas = fee
+            for i in 0..lines.len() {
+                let line = lines[i].trim()
+                if line.len() == 0 { continue }
+                let sep = line.find("|") catch { NotFound { .. } => fail LedgerError { msg: "bad multi_exec line" } }
+                let target = line[0..sep].trim()
+                let script = line[sep + 1..line.len()].trim()
+                let r = n.vm.exec(target, script, remaining_gas) catch { VmError { msg } => fail LedgerError { msg } }
+                remaining_gas -= r.gas_used
+            }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .ValidatorEvidence => {
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee { fail LedgerError { msg: "insufficient balance for evidence fee" } }
+            let _ = n.staking.slash_validator(tx.to_)?
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .EncryptOp => {
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee + amount { fail LedgerError { msg: "insufficient balance for encrypt+fee" } }
+            let new_ct = match tx.encrypted_data {
+                .Some(ct) => {
+                    if !is_fhe_cipher(ct) { fail LedgerError { msg: "encrypt tx requires hfhe_v1| ciphertext" } }
+                    ct.clone()
+                }
+                .None => fail LedgerError { msg: "encrypt tx missing encrypted_data" }
+            }
+            sender.balance -= fee + amount
+            sender.nonce = tx.nonce
+            sender.encrypted_balance = move new_ct
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .DecryptOp => {
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee { fail LedgerError { msg: "insufficient balance for decrypt fee" } }
+            if !is_fhe_cipher(sender.encrypted_balance) {
+                fail LedgerError { msg: "no encrypted balance to decrypt" }
+            }
+            let updated_ct = match tx.encrypted_data {
+                .Some(ct) => ct.clone()
+                .None => "0"
+            }
+            sender.balance = sender.balance - fee + amount
+            sender.nonce = tx.nonce
+            sender.encrypted_balance = move updated_ct
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
         _ => {
             let _ = n.ledger.apply_tx(tx)?
             fee

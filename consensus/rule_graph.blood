@@ -1,0 +1,57 @@
+// On-chain protocol feature activation graph matching lib/core/rule_graph.ml and config/network.env.
+
+@derive(Copy, Eq, Show)
+pub enum RuleMode {
+    Prior
+    Active
+}
+
+@derive(Copy)
+pub struct ChainRules {
+    pub pvac_migration_epoch: u64
+    pub preverify_receipt_epoch: u64
+    pub proposal_protocol_epoch: u64
+    pub private_result_epoch: u64
+    pub validator_admission_epoch: u64
+    pub quorum_count_epoch: u64
+    pub quorum_stake_epoch: u64
+}
+
+pub fn rules_for_chain(chain_id: str) -> ChainRules {
+    if chain_id == "octra-devnet-9871-cluster" {
+        return ChainRules {
+            pvac_migration_epoch: 1260767
+            preverify_receipt_epoch: 1260767
+            proposal_protocol_epoch: 1265416
+            private_result_epoch: 1266000
+            validator_admission_epoch: 1266000
+            quorum_count_epoch: 1306547
+            quorum_stake_epoch: 1737333
+        }
+    }
+    ChainRules {
+        pvac_migration_epoch: 0
+        preverify_receipt_epoch: 0
+        proposal_protocol_epoch: 0
+        private_result_epoch: 0
+        validator_admission_epoch: 0
+        quorum_count_epoch: 0
+        quorum_stake_epoch: 0
+    }
+}
+
+pub fn rule_mode_at(activation_epoch: u64, epoch_id: u64) -> RuleMode {
+    if epoch_id >= activation_epoch { .Active } else { .Prior }
+}
+
+pub fn pvac_active(rules: ChainRules, epoch_id: u64) -> RuleMode {
+    rule_mode_at(rules.pvac_migration_epoch, epoch_id)
+}
+
+pub fn private_result_active(rules: ChainRules, epoch_id: u64) -> RuleMode {
+    rule_mode_at(rules.private_result_epoch, epoch_id)
+}
+
+pub fn validator_admission_active(rules: ChainRules, epoch_id: u64) -> RuleMode {
+    rule_mode_at(rules.validator_admission_epoch, epoch_id)
+}

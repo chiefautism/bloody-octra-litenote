@@ -17,7 +17,12 @@ jobs:
 
       - name: Install toolchain prerequisites (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nexec clang -maes -msse2 "$@"\n' > "$HOME/.local/bin/blood-cc-aes"
+          chmod +x "$HOME/.local/bin/blood-cc-aes"
+          echo "BLOOD_CC=$HOME/.local/bin/blood-cc-aes" >> "$GITHUB_ENV"
 
       - name: Install Blood
         env:
@@ -31,7 +36,7 @@ jobs:
         run: blood --version
 
       - name: Run Blood test suite
-        run: blood test
+        run: blood test --timeout 120
 
       - name: Run Blood check & lint
         run: |
@@ -43,6 +48,7 @@ jobs:
           blood build main -o ./octra_node
           ./octra_node version
           ./octra_node demo
+          ./octra_node fhe-demo
 
       - name: Build WebAssembly light client (Linux with wasm-ld)
         if: runner.os == 'Linux'
