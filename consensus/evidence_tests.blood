@@ -1,0 +1,72 @@
+// Tests for BFT double-vote equivocation detection and rejection of false evidence.
+
+priv fn ev_seed(k: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = k + i.to_u8()
+    }
+    s
+}
+
+test "equivocation evidence catches conflicting double-vote and rejects duplicates" {
+    let s1 = ev_seed(10u8)
+    let a1 = address_from_seed(s1)
+    let vs = ValidatorSet.new([
+        ValidatorInfo { address: a1.clone(), pubkey: std.crypto.ed25519_public(s1), stake: 1000 },
+    ])
+
+    let pid_a = hash("prop", std.bytes.of_str("block-A").view_of())
+    let pid_b = hash("prop", std.bytes.of_str("block-B").view_of())
+
+    let va = sign_vote(Vote {
+        chain_id: "octra-test"
+        epoch_id: 42
+        round: 1
+        vote_type: .Precommit
+        proposal_id: pid_a
+        validator: a1.clone()
+        signature: [0u8; 64]
+    }, s1)
+    let vb = sign_vote(Vote {
+        chain_id: "octra-test"
+        epoch_id: 42
+        round: 1
+        vote_type: .Precommit
+        proposal_id: pid_b
+        validator: a1.clone()
+        signature: [0u8; 64]
+    }, s1)
+
+    let good_ev = EquivocationEvidence {
+        chain_id: "octra-test"
+        vote_a: Vote { chain_id: va.chain_id.clone(), epoch_id: va.epoch_id, round: va.round, vote_type: va.vote_type, proposal_id: va.proposal_id, validator: va.validator.clone(), signature: va.signature }
+        vote_b: Vote { chain_id: vb.chain_id.clone(), epoch_id: vb.epoch_id, round: vb.round, vote_type: vb.vote_type, proposal_id: vb.proposal_id, validator: vb.validator.clone(), signature: vb.signature }
+    }
+    assert verify_equivocation(vs, good_ev) == .Valid
+    assert !is_nil(evidence_id(good_ev))
+
+    // Same proposal is NOT equivocation
+    let dup_ev = EquivocationEvidence {
+        chain_id: "octra-test"
+        vote_a: Vote { chain_id: va.chain_id.clone(), epoch_id: va.epoch_id, round: va.round, vote_type: va.vote_type, proposal_id: va.proposal_id, validator: va.validator.clone(), signature: va.signature }
+        vote_b: Vote { chain_id: va.chain_id.clone(), epoch_id: va.epoch_id, round: va.round, vote_type: va.vote_type, proposal_id: va.proposal_id, validator: va.validator.clone(), signature: va.signature }
+    }
+    assert verify_equivocation(vs, dup_ev) == .Invalid("same_proposal_not_equivocation")
+
+    // Different round is NOT equivocation
+    let vc = sign_vote(Vote {
+        chain_id: "octra-test"
+        epoch_id: 42
+        round: 2
+        vote_type: .Precommit
+        proposal_id: pid_b
+        validator: a1.clone()
+        signature: [0u8; 64]
+    }, s1)
+    let round_ev = EquivocationEvidence {
+        chain_id: "octra-test"
+        vote_a: move va
+        vote_b: move vc
+    }
+    assert verify_equivocation(vs, round_ev) == .Invalid("different_height_round_or_type")
+}

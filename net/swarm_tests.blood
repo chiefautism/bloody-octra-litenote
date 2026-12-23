@@ -1,0 +1,83 @@
+// Live loopback TCP tests for P2P peer discovery (GET_PEERS/PEERS) and signed QUERY_EPOCH_ROOT.
+
+test "live tcp peer discovery and signed epoch root query" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let seed: [u8; 32] = [33u8; 32]
+        let pk = std.crypto.ed25519_public(seed)
+        let responder_addr = address_from_seed(seed)
+        let root = hash("state", std.bytes.of_str("epoch-99").view_of())
+
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        let srv_errs: u64 = 0
+        let got_peers: Vec<str> = []
+        let got_root_ok = false
+
+        scope {
+            let srv = fork {
+                let errs: u64 = 0
+                for _ in 0..2u64 {
+                    let ok = try {
+                        let conn = std.sys.Net.accept(listener)?
+                        defer { std.sys.Net.close_quiet(move conn) }
+                        let req = recv_frame_tcp(conn)?
+                        if req.msg_type == MSG_GET_PEERS {
+                            let pl = encode_peers_list(["178.63.189.154:19000", "38.49.219.175:19000"])
+                            send_frame_tcp(conn, Frame { msg_type: MSG_PEERS, payload: move pl })?
+                        } else if req.msg_type == MSG_QUERY_EPOCH_ROOT {
+                            let q = decode_epoch_root_query(req.payload.view_of())?
+                            let resp = sign_epoch_root_response(EpochRootResponse {
+                                chain_id: q.chain_id.clone()
+                                epoch_id: q.epoch_id
+                                state_root: .Some(root)
+                                responder_addr: responder_addr.clone()
+                                responder_head_epoch: 99
+                                signature: [0u8; 64]
+                            }, seed)
+                            let pl = encode_epoch_root_response(resp)
+                            send_frame_tcp(conn, Frame { msg_type: MSG_EPOCH_ROOT_RESPONSE, payload: move pl })?
+                        }
+                        true
+                    } catch {
+                        FrameError { .. } => false
+                        OceError { .. } => false
+                        std.sys.IoError { .. } => false
+                    }
+                    if !ok {
+                        errs += 1
+                    }
+                }
+                errs
+            }
+
+            let addr = std.sys.SocketAddr.localhost(port)
+            let p_res = try {
+                dial_get_peers(addr)?
+            } catch {
+                FrameError { .. } => []
+                OceError { .. } => []
+                std.sys.IoError { .. } => []
+            }
+            got_peers = move p_res
+
+            got_root_ok = try {
+                let resp = dial_query_epoch_root(addr, EpochRootQuery { chain_id: "octra-devnet-9871-cluster", epoch_id: 99 })?
+                resp.epoch_id == 99 && resp.responder_head_epoch == 99 && verify_epoch_root_response(resp, pk)
+            } catch {
+                FrameError { .. } => false
+                OceError { .. } => false
+                std.sys.IoError { .. } => false
+            }
+
+            srv_errs = std.tasks.Task.join_ok(move srv)
+        }
+
+        assert srv_errs == 0
+        assert got_peers.len() == 2
+        assert got_peers[0] == "178.63.189.154:19000"
+        assert got_root_ok
+    }
+}

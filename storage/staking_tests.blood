@@ -1,0 +1,55 @@
+// End-to-end tests for validator bonding, rewards, exit/cooldown/withdraw, burn, and slashing.
+
+test "validator bond, epoch rewards, exit cooldown, and withdraw lifecycle" {
+    let ledger = Ledger.new()
+    let st = StakingState.new()
+
+    ledger.credit("octVal1", 2000000)
+    ledger.credit("octVal2", 2000000)
+
+    st.bond_validator(mut ledger, "octVal1", "pk1", 1000000)?
+    st.bond_validator(mut ledger, "octVal2", "pk2", 1000000)?
+    assert ledger.get_account("octVal1").balance == 1000000
+
+    // Distribute 100,000 reward pool proportionally (50/50)
+    let dist = st.distribute_epoch_rewards(mut ledger, 100000)
+    assert dist == 100000
+    assert ledger.get_account("octVal1").balance == 1050000
+    assert ledger.get_account("octVal2").balance == 1050000
+
+    // Request exit at epoch 10; withdraw at epoch 15 must fail (cooldown = 10)
+    st.request_exit("octVal1", 10)?
+    let too_early = try {
+        let _ = st.withdraw_bond(mut ledger, "octVal1", 15)?
+        true
+    } catch { LedgerError { .. } => false }
+    assert !too_early
+
+    // Withdraw at epoch 20 succeeds and returns full 1,000,000 bond
+    let paid = st.withdraw_bond(mut ledger, "octVal1", 20)?
+    assert paid == 1000000
+    assert ledger.get_account("octVal1").balance == 2050000
+}
+
+test "validator slashing and token burn" {
+    let ledger = Ledger.new()
+    let st = StakingState.new()
+
+    ledger.credit("octByz", 500000)
+    st.bond_validator(mut ledger, "octByz", "pkByz", 400000)?
+    let penalty = st.slash_validator("octByz")?
+    assert penalty == 200000
+    assert st.total_slashed == 200000
+
+    // Slashed validator cannot re-bond
+    let rebond_ok = try {
+        st.bond_validator(mut ledger, "octByz", "pkByz", 50000)?
+        true
+    } catch { LedgerError { .. } => false }
+    assert !rebond_ok
+
+    // Token burn reduces balance and increments total_burned
+    st.burn_tokens(mut ledger, "octByz", 25000)?
+    assert ledger.get_account("octByz").balance == 75000
+    assert st.total_burned == 25000
+}

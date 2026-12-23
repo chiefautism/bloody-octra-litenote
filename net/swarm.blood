@@ -1,0 +1,135 @@
+// P2P swarm protocol handlers: GET_PEERS/PEERS, signed QUERY_EPOCH_ROOT/EPOCH_ROOT_RESPONSE, and TX_GOSSIP.
+
+pub struct EpochRootQuery {
+    pub chain_id: str
+    pub epoch_id: u64
+}
+
+pub struct EpochRootResponse {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub state_root: Option<[u8; 32]>
+    pub responder_addr: str
+    pub responder_head_epoch: u64
+    pub signature: [u8; 64]
+}
+
+pub fn epoch_root_response_sign_bytes(r: EpochRootResponse) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(r.chain_id)
+    w.put_u64(r.epoch_id)
+    w.put_opt_hash32(r.state_root)
+    w.put_str(r.responder_addr)
+    w.put_u64(r.responder_head_epoch)
+    hash("octra:epoch_root_response:v1", w.as_bytes())
+}
+
+pub fn encode_epoch_root_query(q: EpochRootQuery) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(q.chain_id)
+    w.put_u64(q.epoch_id)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_epoch_root_query(raw: [u8]) -> EpochRootQuery fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = r.get_str()?
+    let epoch_id = r.get_u64()?
+    EpochRootQuery { chain_id, epoch_id }
+}
+
+pub fn encode_epoch_root_response(resp: EpochRootResponse) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(resp.chain_id)
+    w.put_u64(resp.epoch_id)
+    w.put_opt_hash32(resp.state_root)
+    w.put_str(resp.responder_addr)
+    w.put_u64(resp.responder_head_epoch)
+    w.put_sig64(resp.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_epoch_root_response(raw: [u8]) -> EpochRootResponse fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = r.get_str()?
+    let epoch_id = r.get_u64()?
+    let has_root = r.get_u8()?
+    let state_root: Option<[u8; 32]> = if has_root == 1u8 { .Some(r.get_hash32()?) } else { .None }
+    let responder_addr = r.get_str()?
+    let responder_head_epoch = r.get_u64()?
+    let signature = r.get_sig64()?
+    EpochRootResponse {
+        chain_id
+        epoch_id
+        state_root
+        responder_addr
+        responder_head_epoch
+        signature
+    }
+}
+
+pub fn sign_epoch_root_response(resp: EpochRootResponse, seed: [u8; 32]) -> EpochRootResponse {
+    let msg = epoch_root_response_sign_bytes(resp)
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+    EpochRootResponse {
+        chain_id: resp.chain_id.clone()
+        epoch_id: resp.epoch_id
+        state_root: resp.state_root
+        responder_addr: resp.responder_addr.clone()
+        responder_head_epoch: resp.responder_head_epoch
+        signature: sig
+    }
+}
+
+pub fn verify_epoch_root_response(resp: EpochRootResponse, pubkey: [u8; 32]) -> bool {
+    let msg = epoch_root_response_sign_bytes(resp)
+    match std.crypto.ed25519_verify_bytes(pubkey, msg, resp.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn encode_peers_list(endpoints: Vec<str>) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str_list(endpoints)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_peers_list(raw: [u8]) -> Vec<str> fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let count = r.get_u32()?.to_u64()
+    if count > 4096 {
+        fail OceError { msg: "too many peers" }
+    }
+    let out: Vec<str> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(r.get_str()?)
+    }
+    out
+}
+
+pub fn dial_get_peers(addr: std.sys.SocketAddr) -> Vec<str> needs { std.sys.Net } fails { FrameError, OceError, std.sys.IoError } {
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    send_frame_tcp(fd, Frame { msg_type: MSG_GET_PEERS, payload: [] })?
+    let resp = recv_frame_tcp(fd)?
+    if resp.msg_type != MSG_PEERS {
+        fail FrameError { msg: "expected MSG_PEERS" }
+    }
+    decode_peers_list(resp.payload.view_of())?
+}
+
+pub fn dial_query_epoch_root(
+    addr: std.sys.SocketAddr,
+    q: EpochRootQuery,
+) -> EpochRootResponse needs { std.sys.Net } fails { FrameError, OceError, std.sys.IoError } {
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let payload = encode_epoch_root_query(q)
+    send_frame_tcp(fd, Frame { msg_type: MSG_QUERY_EPOCH_ROOT, payload })?
+    let resp = recv_frame_tcp(fd)?
+    if resp.msg_type != MSG_EPOCH_ROOT_RESPONSE {
+        fail FrameError { msg: "expected MSG_EPOCH_ROOT_RESPONSE" }
+    }
+    decode_epoch_root_response(resp.payload.view_of())?
+}

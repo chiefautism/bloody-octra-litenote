@@ -1,0 +1,202 @@
+// Validator staking lifecycle (Bond, Exit, Withdraw, Slash), token burn, and epoch rewards.
+
+pub const UNBONDING_COOLDOWN_EPOCHS: u64 = 10
+pub const SLASH_PERCENT: u64 = 50
+
+@derive(Copy, Eq, Show)
+pub enum ValidatorStatus {
+    Active
+    Unbonding
+    Exited
+    Slashed
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ValidatorRecord {
+    pub address: str
+    pub pubkey_b64: str
+    pub bond: u64
+    pub status: str
+    pub exit_epoch: u64
+    pub rewards_earned: u64
+}
+
+pub struct StakingState {
+    pub validators: Map<str, ValidatorRecord>
+    pub total_burned: u64
+    pub total_slashed: u64
+}
+
+pub fn StakingState.new() -> StakingState {
+    StakingState {
+        validators: Map.new()
+        total_burned: 0
+        total_slashed: 0
+    }
+}
+
+pub fn StakingState.bond_validator(
+    mut st: StakingState,
+    mut ledger: Ledger,
+    addr: str,
+    pubkey_b64: str,
+    amount: u64,
+) fails { LedgerError } {
+    if amount == 0 {
+        fail LedgerError { msg: "bond amount must be positive" }
+    }
+    if st.validators.lookup(addr) is .Some(existing) {
+        if existing.status == "slashed" {
+            fail LedgerError { msg: "slashed validator cannot re-bond" }
+        }
+    }
+    let acc = ledger.get_account(addr)
+    if acc.balance < amount {
+        fail LedgerError { msg: "insufficient balance for validator bond" }
+    }
+    acc.balance -= amount
+    ledger.accounts.insert(addr.clone(), move acc)
+
+    match st.validators.lookup(addr) {
+        .Some(rec) => {
+            rec.bond += amount
+            rec.status = "active"
+            st.validators.insert(addr.clone(), move rec)
+        }
+        .None => {
+            st.validators.insert(addr.clone(), ValidatorRecord {
+                address: addr.clone()
+                pubkey_b64: pubkey_b64.clone()
+                bond: amount
+                status: "active"
+                exit_epoch: 0
+                rewards_earned: 0
+            })
+        }
+    }
+}
+
+pub fn StakingState.request_exit(
+    mut st: StakingState,
+    addr: str,
+    current_epoch: u64,
+) fails { LedgerError } {
+    let rec = match st.validators.lookup(addr) {
+        .Some(r) => r
+        .None => fail LedgerError { msg: "validator not found" }
+    }
+    if rec.status != "active" {
+        fail LedgerError { msg: "validator is not active" }
+    }
+    rec.status = "unbonding"
+    rec.exit_epoch = current_epoch
+    st.validators.insert(addr.clone(), move rec)
+}
+
+pub fn StakingState.withdraw_bond(
+    mut st: StakingState,
+    mut ledger: Ledger,
+    addr: str,
+    current_epoch: u64,
+) -> u64 fails { LedgerError } {
+    let rec = match st.validators.lookup(addr) {
+        .Some(r) => r
+        .None => fail LedgerError { msg: "validator not found" }
+    }
+    if rec.status != "unbonding" {
+        fail LedgerError { msg: "validator is not unbonding" }
+    }
+    if current_epoch < rec.exit_epoch + UNBONDING_COOLDOWN_EPOCHS {
+        fail LedgerError { msg: "unbonding cooldown not elapsed" }
+    }
+    let payout = rec.bond
+    rec.bond = 0
+    rec.status = "exited"
+    st.validators.insert(addr.clone(), move rec)
+    ledger.credit(addr, payout)
+    payout
+}
+
+pub fn StakingState.slash_validator(
+    mut st: StakingState,
+    addr: str,
+) -> u64 fails { LedgerError } {
+    let rec = match st.validators.lookup(addr) {
+        .Some(r) => r
+        .None => fail LedgerError { msg: "validator not found" }
+    }
+    if rec.status == "slashed" {
+        return 0
+    }
+    let penalty = (rec.bond * SLASH_PERCENT) / 100
+    rec.bond -= penalty
+    rec.status = "slashed"
+    st.total_slashed += penalty
+    st.validators.insert(addr.clone(), move rec)
+    penalty
+}
+
+pub fn StakingState.burn_tokens(
+    mut st: StakingState,
+    mut ledger: Ledger,
+    addr: str,
+    amount: u64,
+) fails { LedgerError } {
+    let acc = ledger.get_account(addr)
+    if acc.balance < amount {
+        fail LedgerError { msg: "insufficient balance to burn" }
+    }
+    acc.balance -= amount
+    ledger.accounts.insert(addr.clone(), move acc)
+    st.total_burned += amount
+}
+
+pub fn StakingState.distribute_epoch_rewards(
+    mut st: StakingState,
+    mut ledger: Ledger,
+    epoch_reward_pool: u64,
+) -> u64 {
+    let keys = st.validators.keys_view()
+    let total_active_bond: u64 = 0
+    for i in 0..keys.len() {
+        if st.validators.lookup(keys[i]) is .Some(r) {
+            if r.status == "active" {
+                total_active_bond += r.bond
+            }
+        }
+    }
+    if total_active_bond == 0 || epoch_reward_pool == 0 {
+        return 0
+    }
+    let distributed: u64 = 0
+    let key_list: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        key_list.push(keys[i].clone())
+    }
+    for i in 0..key_list.len() {
+        let addr = key_list[i]
+        if st.validators.lookup(addr) is .Some(rec) {
+            if rec.status == "active" && rec.bond > 0 {
+                let share = (epoch_reward_pool * rec.bond) / total_active_bond
+                if share > 0 {
+                    rec.rewards_earned += share
+                    st.validators.insert(addr.clone(), move rec)
+                    ledger.credit(addr, share)
+                    distributed += share
+                }
+            }
+        }
+    }
+    distributed
+}
+
+pub fn StakingState.list_validators(st: StakingState) -> Vec<ValidatorRecord> {
+    let keys = st.validators.keys_view()
+    let out: Vec<ValidatorRecord> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        if st.validators.lookup(keys[i]) is .Some(r) {
+            out.push(move r)
+        }
+    }
+    out
+}

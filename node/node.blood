@@ -21,6 +21,7 @@ pub struct RpcResponse {
 pub struct LiteNode {
     pub config: NetworkConfig
     pub ledger: Ledger
+    pub staking: StakingState
     pub mempool: Mempool
     pub peers: PeerRegistry
     pub tx_seen: TxSeen
@@ -42,6 +43,7 @@ pub fn LiteNode.new(move config: NetworkConfig) -> LiteNode {
     LiteNode {
         config: move config
         ledger: Ledger.new()
+        staking: StakingState.new()
         mempool: Mempool.new()
         peers: move peers
         tx_seen: TxSeen.with_cap(10000)
@@ -128,6 +130,9 @@ pub fn LiteNode.handle_http(mut n: LiteNode, method: str, path: str, body: str) 
             addrs.push(n.config.validators[i].address.clone())
         }
         return RpcResponse { status: 200, body: std.json.encode(addrs) }
+    }
+    if method == "GET" && path == "/staking/validators" {
+        return RpcResponse { status: 200, body: std.json.encode(n.staking.list_validators()) }
     }
     if method == "GET" && path == "/epoch/latest" {
         if n.ledger.epochs.len() == 0 {

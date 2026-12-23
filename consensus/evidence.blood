@@ -1,0 +1,61 @@
+// Equivocation (double-vote) evidence verification matching lib/consensus/c_evidence.ml.
+
+@derive(Eq, Show)
+pub enum EvidenceVerdict {
+    Valid
+    Invalid(str)
+}
+
+pub struct EquivocationEvidence {
+    pub chain_id: str
+    pub vote_a: Vote
+    pub vote_b: Vote
+}
+
+priv fn ev_hash32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn evidence_id(ev: EquivocationEvidence) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(ev.chain_id)
+    w.put_u64(ev.vote_a.epoch_id)
+    w.put_u32(ev.vote_a.round)
+    w.put_u8(vote_type_to_u8(ev.vote_a.vote_type))
+    w.put_str(ev.vote_a.validator)
+    w.put_hash32(ev.vote_a.proposal_id)
+    w.put_hash32(ev.vote_b.proposal_id)
+    hash("octra:vote_evidence:v1", w.as_bytes())
+}
+
+pub fn verify_equivocation(vs: ValidatorSet, ev: EquivocationEvidence) -> EvidenceVerdict {
+    let a = ev.vote_a
+    let b = ev.vote_b
+    if a.chain_id != ev.chain_id || b.chain_id != ev.chain_id {
+        return .Invalid("chain_id_mismatch")
+    }
+    if a.validator != b.validator {
+        return .Invalid("different_validators")
+    }
+    if a.epoch_id != b.epoch_id || a.round != b.round || a.vote_type != b.vote_type {
+        return .Invalid("different_height_round_or_type")
+    }
+    if ev_hash32_eq(a.proposal_id, b.proposal_id) {
+        return .Invalid("same_proposal_not_equivocation")
+    }
+    if !vs.is_validator(a.validator) {
+        return .Invalid("unknown_validator")
+    }
+    if !verify_vote_sig(vs, a) {
+        return .Invalid("invalid_sig_a")
+    }
+    if !verify_vote_sig(vs, b) {
+        return .Invalid("invalid_sig_b")
+    }
+    .Valid
+}
