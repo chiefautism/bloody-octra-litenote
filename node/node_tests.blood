@@ -164,3 +164,56 @@ test "end-to-end validator bond, program deploy/exec, fee rewards, and merkle pr
     let proof = std.json.decode<AccountProof>(proof_resp.body)?
     assert verify_account_proof(proof, root_hex)
 }
+
+test "end-to-end circle deploy, circle asset put, and state-sync manifest rpc" {
+    let cfg = default_config()
+    let node = LiteNode.new(move cfg)
+    let alice_seed = test_seed(33u8)
+    let circle_seed = test_seed(99u8)
+    let alice = address_from_seed(alice_seed)
+    let circle_id = address_from_seed(circle_seed)
+    node.ledger.credit(alice, 2000000)
+
+    let deploy_tx = sign_tx(Transaction {
+        from: alice.clone()
+        to_: circle_id.clone()
+        amount: "0"
+        nonce: 1
+        ou: "200000"
+        timestamp_json: "1700000010.0"
+        signature: ""
+        public_key: .None
+        message: .None
+        op_type: .CircleDeploy
+        encrypted_data: .Some("circle_prog_hash_v1")
+    }, alice_seed)?
+    let _ = node.submit_tx(move deploy_tx)?
+    let _ = node.produce_epoch()
+    assert node.circles.circles.contains(circle_id)
+
+    let asset_tx = sign_tx(Transaction {
+        from: alice.clone()
+        to_: circle_id.clone()
+        amount: "0"
+        nonce: 2
+        ou: "10000"
+        timestamp_json: "1700000011.0"
+        signature: ""
+        public_key: .None
+        message: .Some("manifest=v1")
+        op_type: .CircleAssetPut
+        encrypted_data: .None
+    }, alice_seed)?
+    let _ = node.submit_tx(move asset_tx)?
+    let _ = node.produce_epoch()
+    assert node.circles.get_asset(circle_id, "manifest") == .Some("v1")
+
+    let manifest_resp = node.handle_http("GET", "/state-sync/manifest", "")
+    assert manifest_resp.status == 200
+    let manifest = decode_manifest_json(manifest_resp.body)?
+    assert manifest.chain_id == node.config.chain_id
+    assert manifest.epoch_id == 2
+    assert manifest.exporter_addr == "octLiteNodeBlood"
+    assert manifest.state_root == std.enc.hex_32(node.ledger.state_root())
+    assert manifest.chunks.len() >= 1
+}

@@ -1,0 +1,206 @@
+// Live loopback TCP tests for PeerGuard banning, multi-peer TX_GOSSIP fanout, and GET_PEERS discovery merge.
+
+test "peer guard tracks scores strikes ban threshold and expiry" {
+    let cfg = PeerGuardConfig {
+        bad_window_s: 60
+        max_bad: 3
+        ban_s: 120
+        conn_window_s: 10
+        max_conn: 2
+    }
+    let guard = PeerGuard.with_config(cfg)
+    let peer = "192.0.2.10:19000"
+
+    assert host_of_addr(peer) == "192.0.2.10"
+    assert !guard.is_banned(peer, 1000)
+
+    guard.report_good(peer, 1000, 5)
+    assert guard.score(peer) == 5
+
+    // First two strikes note without banning.
+    let r1 = guard.report_bad(peer, 1001, "invalid_frame_handshake")
+    assert r1 is .Noted { strikes: 1 }
+    assert !guard.is_banned(peer, 1001)
+
+    let r2 = guard.report_bad(peer, 1002, "bad_signature_handshake")
+    assert r2 is .Noted { strikes: 2 }
+    assert !guard.is_banned(peer, 1002)
+
+    // Third strike crosses max_bad and bans until 1003 + 120 = 1123.
+    let r3 = guard.report_bad(peer, 1003, "stale_root")
+    assert r3 is .Banned { until: 1123 }
+    assert guard.is_banned(peer, 1003)
+    assert guard.is_banned(peer, 1122)
+    assert guard.score(peer) == -25
+    assert guard.strikes(peer) == 3
+    assert guard.ban_until(peer) == 1123
+
+    // Banned endpoint is rejected by admit_conn while ban is active.
+    let v_drop = guard.admit_conn(peer, 1050, false)
+    assert v_drop is .Drop { reason: "banned" }
+
+    // Known peers bypass ban check.
+    let v_known = guard.admit_conn(peer, 1050, true)
+    assert v_known is .Accept
+
+    // After ban expires at t=1123, endpoint is admitted again.
+    assert !guard.is_banned(peer, 1123)
+    let v_after = guard.admit_conn(peer, 1123, false)
+    assert v_after is .Accept
+
+    // Connection budget exceeded bans unknown peer.
+    let flooder = "192.0.2.99:19000"
+    assert guard.admit_conn(flooder, 2000, false) is .Accept
+    assert guard.admit_conn(flooder, 2001, false) is .Accept
+    assert guard.admit_conn(flooder, 2002, false) is .Drop { reason: "connection_budget" }
+    assert guard.is_banned(flooder, 2002)
+
+    // Prune removes expired non-banned entries.
+    let pruned = guard.prune(3000, 100)
+    assert pruned == 2
+}
+
+test "live tcp multi-peer tx gossip fanout and deduplication" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+        let l1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer { std.sys.Net.close_quiet(move l1) }
+        let p1 = std.sys.Net.local_port(l1)?
+
+        let l2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer { std.sys.Net.close_quiet(move l2) }
+        let p2 = std.sys.Net.local_port(l2)?
+
+        let tx_json = "{\"from\":\"oct1a\",\"to\":\"oct1b\",\"amount\":42,\"nonce\":1}"
+        let rx1 = ""
+        let rx2 = ""
+        let first_count: u64 = 0
+        let dup_count: u64 = 0
+
+        scope {
+            let s1 = fork {
+                try {
+                    let conn = std.sys.Net.accept(l1)?
+                    defer { std.sys.Net.close_quiet(move conn) }
+                    let f = recv_frame_tcp(conn)?
+                    if f.msg_type == MSG_TX_GOSSIP {
+                        std.text.from_utf8(f.payload)?
+                    } else {
+                        ""
+                    }
+                } catch {
+                    FrameError { .. } => "err:frame"
+                    std.sys.IoError { .. } => "err:io"
+                    std.Malformed { .. } => "err:utf8"
+                }
+            }
+
+            let s2 = fork {
+                try {
+                    let conn = std.sys.Net.accept(l2)?
+                    defer { std.sys.Net.close_quiet(move conn) }
+                    let f = recv_frame_tcp(conn)?
+                    if f.msg_type == MSG_TX_GOSSIP {
+                        std.text.from_utf8(f.payload)?
+                    } else {
+                        ""
+                    }
+                } catch {
+                    FrameError { .. } => "err:frame"
+                    std.sys.IoError { .. } => "err:io"
+                    std.Malformed { .. } => "err:utf8"
+                }
+            }
+
+            let seen = TxSeen.with_cap(64)
+            let peers: Vec<std.sys.SocketAddr> = [
+                std.sys.SocketAddr.localhost(p1),
+                std.sys.SocketAddr.localhost(p2),
+            ]
+            first_count = gossip_tx_to_peers(peers, tx_json, mut seen)
+            // Re-gossiping the same tx must be deduplicated without dialing again.
+            dup_count = gossip_tx_to_peers(peers, tx_json, mut seen)
+
+            rx1 = std.tasks.Task.join_ok(move s1)
+            rx2 = std.tasks.Task.join_ok(move s2)
+        }
+
+        assert first_count == 2
+        assert dup_count == 0
+        assert rx1 == tx_json
+        assert rx2 == tx_json
+    }
+}
+
+test "live tcp get_peers discovery and registry merge" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+        let l1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer { std.sys.Net.close_quiet(move l1) }
+        let p1 = std.sys.Net.local_port(l1)?
+
+        let l2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer { std.sys.Net.close_quiet(move l2) }
+        let p2 = std.sys.Net.local_port(l2)?
+
+        let reg = PeerRegistry.new()
+        let added: u64 = 0
+        let s1_ok = false
+        let s2_ok = false
+
+        scope {
+            let s1 = fork {
+                try {
+                    let conn = std.sys.Net.accept(l1)?
+                    defer { std.sys.Net.close_quiet(move conn) }
+                    let req = recv_frame_tcp(conn)?
+                    if req.msg_type == MSG_GET_PEERS {
+                        let pl = encode_peers_list(["178.63.189.154:19000", "38.49.219.175:19000"])
+                        send_frame_tcp(conn, Frame { msg_type: MSG_PEERS, payload: move pl })?
+                        true
+                    } else {
+                        false
+                    }
+                } catch {
+                    FrameError { .. } => false
+                    std.sys.IoError { .. } => false
+                }
+            }
+
+            let s2 = fork {
+                try {
+                    let conn = std.sys.Net.accept(l2)?
+                    defer { std.sys.Net.close_quiet(move conn) }
+                    let req = recv_frame_tcp(conn)?
+                    if req.msg_type == MSG_GET_PEERS {
+                        // One overlapping peer and one new peer to verify merge deduplication.
+                        let pl = encode_peers_list(["38.49.219.175:19000", "203.0.113.55:19000"])
+                        send_frame_tcp(conn, Frame { msg_type: MSG_PEERS, payload: move pl })?
+                        true
+                    } else {
+                        false
+                    }
+                } catch {
+                    FrameError { .. } => false
+                    std.sys.IoError { .. } => false
+                }
+            }
+
+            let seeds: Vec<std.sys.SocketAddr> = [
+                std.sys.SocketAddr.localhost(p1),
+                std.sys.SocketAddr.localhost(p2),
+            ]
+            added = discover_and_merge_peers(seeds, mut reg)
+
+            s1_ok = std.tasks.Task.join_ok(move s1)
+            s2_ok = std.tasks.Task.join_ok(move s2)
+        }
+
+        assert s1_ok && s2_ok
+        assert added == 3
+        assert reg.len() == 3
+        assert reg.peers.contains("178.63.189.154:19000")
+        assert reg.peers.contains("38.49.219.175:19000")
+        assert reg.peers.contains("203.0.113.55:19000")
+    }
+}

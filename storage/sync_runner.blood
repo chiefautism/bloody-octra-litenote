@@ -1,0 +1,129 @@
+// State-sync manifest bundle export and verified chunked ledger restore.
+
+pub fn encode_manifest_json(manifest: StateSyncManifest) -> str {
+    std.json.encode(manifest)
+}
+
+pub fn decode_manifest_json(raw: str) -> StateSyncManifest fails { SyncError } {
+    std.json.decode<StateSyncManifest>(raw) catch {
+        std.json.Bad { .. } => fail SyncError { msg: "invalid state sync manifest json" }
+    }
+}
+
+pub fn export_state_sync_bundle(
+    ledger: Ledger,
+    chain_id: str,
+    exporter_addr: str,
+    chunk_size: u64,
+) -> (StateSyncManifest, Vec<Vec<u8>>) {
+    let keys = ledger.accounts.keys_view()
+    let sorted: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        sorted.push(keys[i].clone())
+    }
+    sorted.sort()
+
+    let accs: Vec<Account> = Vec.with_capacity(sorted.len())
+    for i in 0..sorted.len() {
+        accs.push(ledger.get_account(sorted[i]))
+    }
+
+    let state_root_hex = std.enc.hex_32(ledger.state_root())
+    let snap = LedgerSnapshot {
+        head_epoch: ledger.head_epoch
+        txid_hi: ledger.txid_hi
+        state_root: state_root_hex.clone()
+        accounts: move accs
+    }
+    let json = std.json.encode(snap)
+    let raw = std.bytes.of_str(json)
+    let total = raw.len()
+    let step = if chunk_size == 0 { total } else { chunk_size }
+
+    let chunk_metas: Vec<SyncChunk> = []
+    let chunk_blobs: Vec<Vec<u8>> = []
+
+    let offset: u64 = 0
+    let idx: u64 = 0
+    while offset < total {
+        let end = if offset + step < total { offset + step } else { total }
+        let piece = raw.slice(offset, end)
+        let digest = std.crypto.sha256(piece.view_of())
+        chunk_metas.push(SyncChunk {
+            index: idx
+            sha256_hex: std.enc.hex_32(digest)
+            size_bytes: piece.len()
+        })
+        chunk_blobs.push(move piece)
+        offset = end
+        idx += 1
+    }
+
+    let manifest = StateSyncManifest {
+        chain_id: chain_id.clone()
+        epoch_id: ledger.head_epoch
+        state_root: state_root_hex
+        txid_hi: ledger.txid_hi
+        exporter_addr: exporter_addr.clone()
+        chunks: move chunk_metas
+    }
+    (move manifest, move chunk_blobs)
+}
+
+pub fn restore_ledger_from_chunks(
+    manifest: StateSyncManifest,
+    cfg: NetworkConfig,
+    chunks: Vec<Vec<u8>>,
+) -> Ledger fails { SyncError } {
+    verify_manifest_checkpoint(manifest, cfg)?
+
+    if chunks.len() != manifest.chunks.len() {
+        fail SyncError { msg: "chunk count mismatches manifest" }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    for i in 0..manifest.chunks.len() {
+        let meta = manifest.chunks[i]
+        let blob = chunks[i]
+        if !verify_chunk_bytes(meta, blob.view_of()) {
+            fail SyncError { msg: "chunk verification failed at index $i" }
+        }
+        buf.push_bytes(blob.view_of())
+    }
+
+    let json_str = buf.to_str() catch {
+        std.Malformed { .. } => fail SyncError { msg: "reassembled snapshot is not valid utf-8" }
+    }
+    let snap = std.json.decode<LedgerSnapshot>(json_str) catch {
+        std.json.Bad { .. } => fail SyncError { msg: "invalid ledger snapshot json" }
+    }
+
+    if snap.head_epoch != manifest.epoch_id {
+        fail SyncError { msg: "snapshot head_epoch mismatches manifest" }
+    }
+    if snap.txid_hi != manifest.txid_hi {
+        fail SyncError { msg: "snapshot txid_hi mismatches manifest" }
+    }
+    if snap.state_root != manifest.state_root {
+        fail SyncError { msg: "snapshot state_root mismatches manifest" }
+    }
+
+    let ledger = Ledger.new()
+    ledger.head_epoch = snap.head_epoch
+    ledger.txid_hi = snap.txid_hi
+    for i in 0..snap.accounts.len() {
+        let a = snap.accounts[i]
+        ledger.accounts.insert(a.address.clone(), Account {
+            address: a.address.clone()
+            balance: a.balance
+            nonce: a.nonce
+            encrypted_balance: a.encrypted_balance.clone()
+        })
+    }
+
+    let computed_root = std.enc.hex_32(ledger.state_root())
+    if computed_root != manifest.state_root {
+        fail SyncError { msg: "restored ledger state_root mismatches manifest" }
+    }
+    ledger
+}

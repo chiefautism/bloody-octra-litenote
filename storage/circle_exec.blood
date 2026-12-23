@@ -1,0 +1,487 @@
+// Circle runtime state & outbox/relay/ingress transport state machine.
+// Mirrors circle_runtime/{circle_program.ml, circle_runtime_storage.ml, transport/circle_transport_machine.ml}.
+
+pub struct CircleError {
+    pub code: str
+    pub msg: str
+}
+
+pub struct CircleState {
+    pub circle_id: str
+    pub owner: str
+    pub program_hash: str
+    pub assets: Map<str, str>
+    pub sealed_slots: Map<str, str>
+    pub key_grants: Map<str, u64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutboxStatus {
+    Open
+    Claimed
+    Cancelled
+    Committed
+}
+
+pub struct OutboxIntent {
+    pub intent_id: str
+    pub circle_id: str
+    pub destination: str
+    pub payload_hash: str
+    pub expiry_epoch: u64
+    pub status: OutboxStatus
+    pub relayer: Option<str>
+    pub claim_expiry_epoch: u64
+    pub ingress_hash: Option<str>
+}
+
+pub struct CircleAssetPut {
+    pub circle_id: str
+    pub caller: str
+    pub asset_key: str
+    pub asset_value: str
+}
+
+pub struct CircleSealedSlotPut {
+    pub circle_id: str
+    pub caller: str
+    pub slot_key: str
+    pub expected_digest: str
+    pub passphrase: str
+}
+
+pub struct CircleOutboxOpen {
+    pub intent_id: str
+    pub circle_id: str
+    pub caller: str
+    pub destination: str
+    pub payload_hash: str
+    pub current_epoch: u64
+    pub expiry_epoch: u64
+}
+
+pub struct CircleStore {
+    pub circles: Map<str, CircleState>
+    pub outboxes: Map<str, OutboxIntent>
+}
+
+pub fn CircleStore.new() -> CircleStore {
+    CircleStore {
+        circles: Map.new()
+        outboxes: Map.new()
+    }
+}
+
+pub fn is_reserved_circle_storage_key(key: str) -> bool {
+    key.starts_with("object_policy:")
+        || key.starts_with("object_binding:")
+        || key.starts_with("object_member:")
+        || key.starts_with("object_transition:")
+        || key.starts_with("balance_binding:")
+        || key.starts_with("register_binding:")
+        || key.starts_with("balance_cell:")
+        || key.starts_with("balance_workflow:")
+        || key.starts_with("register_cell:")
+        || key.starts_with("register_workflow:")
+        || key.starts_with("state_descriptor:")
+        || key.starts_with("transport_policy:")
+        || key.starts_with("hfhe_policy:")
+        || key.starts_with("key_policy:")
+        || key.starts_with("mailbox:")
+        || key.starts_with("outbox:")
+        || key.starts_with("ingress:")
+}
+
+pub fn CircleStore.deploy_circle(
+    mut store: CircleStore,
+    circle_id: str,
+    owner: str,
+    program_hash: str,
+) fails { CircleError } {
+    if circle_id.is_empty() {
+        fail CircleError { code: "invalid_circle_id", msg: "circle_id must not be empty" }
+    }
+    if owner.is_empty() {
+        fail CircleError { code: "invalid_owner", msg: "owner must not be empty" }
+    }
+    if program_hash.is_empty() {
+        fail CircleError { code: "invalid_program_hash", msg: "program_hash must not be empty" }
+    }
+    if store.circles.contains(circle_id) {
+        fail CircleError { code: "circle_already_exists", msg: "circle already deployed: $circle_id" }
+    }
+    store.circles.insert(circle_id.clone(), CircleState {
+        circle_id: circle_id.clone()
+        owner: owner.clone()
+        program_hash: program_hash.clone()
+        assets: Map.new()
+        sealed_slots: Map.new()
+        key_grants: Map.new()
+    })
+}
+
+pub fn CircleStore.put_asset(
+    mut store: CircleStore,
+    req: CircleAssetPut,
+) fails { CircleError } {
+    if req.asset_key.is_empty() {
+        fail CircleError { code: "invalid_asset_key", msg: "asset_key must not be empty" }
+    }
+    if is_reserved_circle_storage_key(req.asset_key) {
+        fail CircleError { code: "circle_runtime_reserved_storage_key", msg: "reserved storage key: ${req.asset_key}" }
+    }
+    match store.circles.get_view(req.circle_id) {
+        .None => fail CircleError { code: "circle_not_found", msg: "circle not found: ${req.circle_id}" }
+        .Some(c) => {
+            if c.owner != req.caller {
+                fail CircleError { code: "unauthorized", msg: "only circle owner can put assets" }
+            }
+        }
+    }
+    if store.circles.remove(req.circle_id) is .Some(circle) {
+        circle.assets.insert(req.asset_key.clone(), req.asset_value.clone())
+        store.circles.insert(req.circle_id.clone(), move circle)
+    }
+}
+
+pub fn CircleStore.get_asset(
+    store: CircleStore,
+    circle_id: str,
+    asset_key: str,
+) -> Option<str> {
+    match store.circles.get_view(circle_id) {
+        .None => .None
+        .Some(c) => c.assets.lookup(asset_key)
+    }
+}
+
+pub fn CircleStore.put_sealed_slot(
+    mut store: CircleStore,
+    req: CircleSealedSlotPut,
+    plaintext: [u8],
+) fails { CircleError } {
+    if req.slot_key.is_empty() {
+        fail CircleError { code: "invalid_slot_key", msg: "slot_key must not be empty" }
+    }
+    if is_reserved_circle_storage_key(req.slot_key) {
+        fail CircleError { code: "circle_runtime_reserved_storage_key", msg: "reserved storage key: ${req.slot_key}" }
+    }
+    match store.circles.get_view(req.circle_id) {
+        .None => fail CircleError { code: "circle_not_found", msg: "circle not found: ${req.circle_id}" }
+        .Some(c) => {
+            if c.owner != req.caller {
+                fail CircleError { code: "unauthorized", msg: "only circle owner can put sealed slots" }
+            }
+        }
+    }
+    if !sealed_matches_digest(req.circle_id, req.slot_key, req.passphrase, req.expected_digest, plaintext) {
+        fail CircleError { code: "invalid_sealed_digest", msg: "sealed slot digest verification failed" }
+    }
+    if store.circles.remove(req.circle_id) is .Some(circle) {
+        circle.sealed_slots.insert(req.slot_key.clone(), req.expected_digest.clone())
+        store.circles.insert(req.circle_id.clone(), move circle)
+    }
+}
+
+pub fn CircleStore.get_sealed_slot(
+    store: CircleStore,
+    circle_id: str,
+    slot_key: str,
+) -> Option<str> {
+    match store.circles.get_view(circle_id) {
+        .None => .None
+        .Some(c) => c.sealed_slots.lookup(slot_key)
+    }
+}
+
+pub fn CircleStore.grant_key(
+    mut store: CircleStore,
+    circle_id: str,
+    caller: str,
+    grantee: str,
+    expiry_epoch: u64,
+    current_epoch: u64,
+) fails { CircleError } {
+    if grantee.is_empty() {
+        fail CircleError { code: "invalid_grantee", msg: "grantee must not be empty" }
+    }
+    if expiry_epoch <= current_epoch {
+        fail CircleError { code: "invalid_key_expiry", msg: "expiry_epoch must be greater than current_epoch" }
+    }
+    match store.circles.get_view(circle_id) {
+        .None => fail CircleError { code: "circle_not_found", msg: "circle not found: $circle_id" }
+        .Some(c) => {
+            if c.owner != caller {
+                fail CircleError { code: "unauthorized", msg: "only circle owner can grant keys" }
+            }
+        }
+    }
+    if store.circles.remove(circle_id) is .Some(circle) {
+        circle.key_grants.insert(grantee.clone(), expiry_epoch)
+        store.circles.insert(circle_id.clone(), move circle)
+    }
+}
+
+pub fn CircleStore.extend_key(
+    mut store: CircleStore,
+    circle_id: str,
+    caller: str,
+    grantee: str,
+    new_expiry_epoch: u64,
+    current_epoch: u64,
+) fails { CircleError } {
+    if new_expiry_epoch <= current_epoch {
+        fail CircleError { code: "invalid_key_expiry", msg: "new_expiry_epoch must be greater than current_epoch" }
+    }
+    match store.circles.get_view(circle_id) {
+        .None => fail CircleError { code: "circle_not_found", msg: "circle not found: $circle_id" }
+        .Some(c) => {
+            if c.owner != caller {
+                fail CircleError { code: "unauthorized", msg: "only circle owner can extend keys" }
+            }
+            match c.key_grants.lookup(grantee) {
+                .None => fail CircleError { code: "key_grant_not_found", msg: "key grant not found for $grantee" }
+                .Some(old_expiry) => {
+                    if old_expiry == 0 {
+                        fail CircleError { code: "key_revoked", msg: "cannot extend a revoked key" }
+                    }
+                    if new_expiry_epoch < old_expiry {
+                        fail CircleError { code: "invalid_key_expiry", msg: "new_expiry_epoch cannot shorten existing grant" }
+                    }
+                }
+            }
+        }
+    }
+    if store.circles.remove(circle_id) is .Some(circle) {
+        circle.key_grants.insert(grantee.clone(), new_expiry_epoch)
+        store.circles.insert(circle_id.clone(), move circle)
+    }
+}
+
+pub fn CircleStore.revoke_key(
+    mut store: CircleStore,
+    circle_id: str,
+    caller: str,
+    grantee: str,
+) fails { CircleError } {
+    match store.circles.get_view(circle_id) {
+        .None => fail CircleError { code: "circle_not_found", msg: "circle not found: $circle_id" }
+        .Some(c) => {
+            if c.owner != caller {
+                fail CircleError { code: "unauthorized", msg: "only circle owner can revoke keys" }
+            }
+            if !c.key_grants.contains(grantee) {
+                fail CircleError { code: "key_grant_not_found", msg: "key grant not found for $grantee" }
+            }
+        }
+    }
+    if store.circles.remove(circle_id) is .Some(circle) {
+        circle.key_grants.insert(grantee.clone(), 0)
+        store.circles.insert(circle_id.clone(), move circle)
+    }
+}
+
+pub fn CircleStore.erase_key(
+    mut store: CircleStore,
+    circle_id: str,
+    caller: str,
+    grantee: str,
+) fails { CircleError } {
+    match store.circles.get_view(circle_id) {
+        .None => fail CircleError { code: "circle_not_found", msg: "circle not found: $circle_id" }
+        .Some(c) => {
+            if c.owner != caller {
+                fail CircleError { code: "unauthorized", msg: "only circle owner can erase keys" }
+            }
+            if !c.key_grants.contains(grantee) {
+                fail CircleError { code: "key_grant_not_found", msg: "key grant not found for $grantee" }
+            }
+        }
+    }
+    if store.circles.remove(circle_id) is .Some(circle) {
+        let _ = circle.key_grants.remove(grantee)
+        store.circles.insert(circle_id.clone(), move circle)
+    }
+}
+
+pub fn CircleStore.has_valid_key(
+    store: CircleStore,
+    circle_id: str,
+    grantee: str,
+    epoch: u64,
+) -> bool {
+    match store.circles.get_view(circle_id) {
+        .None => false
+        .Some(c) => match c.key_grants.lookup(grantee) {
+            .None => false
+            .Some(expiry) => expiry > 0 && epoch < expiry
+        }
+    }
+}
+
+pub fn CircleStore.open_outbox(
+    mut store: CircleStore,
+    req: CircleOutboxOpen,
+) fails { CircleError } {
+    if req.intent_id.is_empty() {
+        fail CircleError { code: "invalid_intent_id", msg: "intent_id must not be empty" }
+    }
+    if req.destination.is_empty() {
+        fail CircleError { code: "invalid_destination", msg: "destination must not be empty" }
+    }
+    if req.payload_hash.is_empty() {
+        fail CircleError { code: "invalid_payload_hash", msg: "payload_hash must not be empty" }
+    }
+    if req.expiry_epoch <= req.current_epoch {
+        fail CircleError { code: "circle_outbox_expired", msg: "outbox intent expiry must be in the future" }
+    }
+    match store.circles.get_view(req.circle_id) {
+        .None => fail CircleError { code: "circle_not_found", msg: "circle not found: ${req.circle_id}" }
+        .Some(c) => {
+            if c.owner != req.caller {
+                fail CircleError { code: "unauthorized", msg: "only circle owner can open outbox intents" }
+            }
+        }
+    }
+    if store.outboxes.contains(req.intent_id) {
+        fail CircleError { code: "circle_outbox_exists", msg: "outbox intent already exists: ${req.intent_id}" }
+    }
+    store.outboxes.insert(req.intent_id.clone(), OutboxIntent {
+        intent_id: req.intent_id.clone()
+        circle_id: req.circle_id.clone()
+        destination: req.destination.clone()
+        payload_hash: req.payload_hash.clone()
+        expiry_epoch: req.expiry_epoch
+        status: .Open
+        relayer: .None
+        claim_expiry_epoch: 0
+        ingress_hash: .None
+    })
+}
+
+pub fn CircleStore.claim_relay(
+    mut store: CircleStore,
+    intent_id: str,
+    relayer: str,
+    current_epoch: u64,
+    claim_expiry_epoch: u64,
+) fails { CircleError } {
+    if relayer.is_empty() {
+        fail CircleError { code: "invalid_relayer", msg: "relayer must not be empty" }
+    }
+    match store.outboxes.get_view(intent_id) {
+        .None => fail CircleError { code: "circle_outbox_not_found", msg: "outbox intent not found: $intent_id" }
+        .Some(intent) => {
+            if intent.expiry_epoch <= current_epoch {
+                fail CircleError { code: "circle_outbox_expired", msg: "outbox intent already expired" }
+            }
+            if claim_expiry_epoch <= current_epoch || claim_expiry_epoch > intent.expiry_epoch {
+                fail CircleError { code: "circle_relay_claim_window_invalid", msg: "relay claim window is invalid for this intent" }
+            }
+            match intent.status {
+                .Open => {}
+                .Claimed => {
+                    if intent.claim_expiry_epoch > current_epoch {
+                        fail CircleError { code: "circle_relay_claim_active", msg: "outbox intent already has a live relay claim" }
+                    }
+                }
+                .Cancelled => fail CircleError { code: "circle_outbox_cancelled", msg: "outbox intent is cancelled" }
+                .Committed => fail CircleError { code: "circle_outbox_already_committed", msg: "outbox intent already committed" }
+            }
+        }
+    }
+    if store.outboxes.remove(intent_id) is .Some(intent) {
+        intent.status = .Claimed
+        intent.relayer = .Some(relayer.clone())
+        intent.claim_expiry_epoch = claim_expiry_epoch
+        store.outboxes.insert(intent_id.clone(), move intent)
+    }
+}
+
+pub fn CircleStore.cancel_relay(
+    mut store: CircleStore,
+    intent_id: str,
+    caller: str,
+) fails { CircleError } {
+    match store.outboxes.get_view(intent_id) {
+        .None => fail CircleError { code: "circle_outbox_not_found", msg: "outbox intent not found: $intent_id" }
+        .Some(intent) => {
+            match intent.status {
+                .Committed => fail CircleError { code: "circle_outbox_already_committed", msg: "cannot cancel committed outbox intent" }
+                .Cancelled => fail CircleError { code: "circle_outbox_cancelled", msg: "outbox intent is already cancelled" }
+                .Open | .Claimed => {
+                    let is_owner = match store.circles.get_view(intent.circle_id) {
+                        .Some(c) => c.owner == caller
+                        .None => false
+                    }
+                    let is_relayer = match intent.relayer {
+                        .Some(r) => r == caller
+                        .None => false
+                    }
+                    if !is_owner && !is_relayer {
+                        fail CircleError { code: "unauthorized", msg: "only circle owner or active relayer can cancel" }
+                    }
+                }
+            }
+        }
+    }
+    if store.outboxes.remove(intent_id) is .Some(intent) {
+        intent.status = .Cancelled
+        intent.relayer = .None
+        intent.claim_expiry_epoch = 0
+        store.outboxes.insert(intent_id.clone(), move intent)
+    }
+}
+
+pub fn CircleStore.commit_ingress(
+    mut store: CircleStore,
+    intent_id: str,
+    relayer: str,
+    ingress_hash: str,
+    current_epoch: u64,
+) fails { CircleError } {
+    if ingress_hash.is_empty() {
+        fail CircleError { code: "invalid_ingress_hash", msg: "ingress_hash must not be empty" }
+    }
+    match store.outboxes.get_view(intent_id) {
+        .None => fail CircleError { code: "circle_outbox_not_found", msg: "outbox intent not found: $intent_id" }
+        .Some(intent) => {
+            if intent.expiry_epoch <= current_epoch {
+                fail CircleError { code: "circle_outbox_expired", msg: "outbox intent already expired" }
+            }
+            match intent.status {
+                .Open => fail CircleError { code: "circle_relay_claim_required", msg: "outbox intent requires a live relay claim" }
+                .Cancelled => fail CircleError { code: "circle_outbox_cancelled", msg: "outbox intent is cancelled" }
+                .Committed => fail CircleError { code: "circle_outbox_already_committed", msg: "outbox intent already committed" }
+                .Claimed => {
+                    if intent.claim_expiry_epoch <= current_epoch {
+                        fail CircleError { code: "circle_relay_claim_inactive", msg: "relay claim is expired" }
+                    }
+                    match intent.relayer {
+                        .None => fail CircleError { code: "circle_relay_claim_inactive", msg: "relay claim is missing" }
+                        .Some(active_relayer) => {
+                            if active_relayer != relayer {
+                                fail CircleError { code: "circle_relay_claim_mismatch", msg: "ingress relayer does not match active claim" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if store.outboxes.remove(intent_id) is .Some(intent) {
+        intent.status = .Committed
+        intent.ingress_hash = .Some(ingress_hash.clone())
+        store.outboxes.insert(intent_id.clone(), move intent)
+    }
+}
+
+pub fn CircleStore.get_outbox_status(
+    store: CircleStore,
+    intent_id: str,
+) -> Option<OutboxStatus> {
+    match store.outboxes.get_view(intent_id) {
+        .None => .None
+        .Some(intent) => .Some(intent.status)
+    }
+}

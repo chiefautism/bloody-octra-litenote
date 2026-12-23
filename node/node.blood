@@ -23,6 +23,7 @@ pub struct LiteNode {
     pub ledger: Ledger
     pub staking: StakingState
     pub vm: ProgramVm
+    pub circles: CircleStore
     pub mempool: Mempool
     pub peers: PeerRegistry
     pub tx_seen: TxSeen
@@ -46,6 +47,7 @@ pub fn LiteNode.new(move config: NetworkConfig) -> LiteNode {
         ledger: Ledger.new()
         staking: StakingState.new()
         vm: ProgramVm.new()
+        circles: CircleStore.new()
         mempool: Mempool.new()
         peers: move peers
         tx_seen: TxSeen.with_cap(10000)
@@ -148,6 +150,48 @@ priv fn execute_tx_on_node(mut n: LiteNode, tx: Transaction) -> u64 fails { Ledg
             if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
             if sender.balance < fee { fail LedgerError { msg: "insufficient balance for deploy fee" } }
             let _ = n.vm.deploy(tx.from, tx.nonce, code) catch { VmError { msg } => fail LedgerError { msg } }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .CircleDeploy => {
+            let prog_hash = match tx.encrypted_data { .Some(h) => h.clone(), .None => "" }
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee { fail LedgerError { msg: "insufficient balance for circle deploy fee" } }
+            n.circles.deploy_circle(tx.to_, tx.from, prog_hash) catch {
+                CircleError { msg, .. } => fail LedgerError { msg }
+            }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            n.ledger.accounts.insert(tx.from.clone(), move sender)
+            let txid = tx_hash(tx) catch { TxError { msg, .. } => fail LedgerError { msg } }
+            n.ledger.txid_hi += 1
+            n.ledger.tx_archive.insert(move txid, n.ledger.head_epoch + 1)
+            fee
+        }
+        .CircleAssetPut => {
+            let kv = match tx.message { .Some(m) => m.clone(), .None => "" }
+            let sender = n.ledger.get_account(tx.from)
+            if tx.nonce != sender.nonce + 1 { fail LedgerError { msg: "nonce mismatch" } }
+            if sender.balance < fee { fail LedgerError { msg: "insufficient balance for circle asset fee" } }
+            let eq = kv.find("=") catch {
+                NotFound { .. } => fail LedgerError { msg: "circle_asset_put message must be key=value" }
+            }
+            let asset_key = kv[0..eq].trim()
+            let asset_value = kv[eq + 1..kv.len()].trim()
+            n.circles.put_asset(CircleAssetPut {
+                circle_id: tx.to_.clone()
+                caller: tx.from.clone()
+                asset_key
+                asset_value
+            }) catch {
+                CircleError { msg, .. } => fail LedgerError { msg }
+            }
             sender.balance -= fee
             sender.nonce = tx.nonce
             n.ledger.accounts.insert(tx.from.clone(), move sender)
@@ -321,6 +365,10 @@ pub fn LiteNode.handle_http(mut n: LiteNode, method: str, path: str, body: str) 
     if method == "GET" && path == "/merkle-root" {
         let root = std.enc.hex_32(merkle_state_root(n.ledger))
         return RpcResponse { status: 200, body: "{\"merkle_root\":\"$root\",\"epoch_id\":${n.ledger.head_epoch}}" }
+    }
+    if method == "GET" && path == "/state-sync/manifest" {
+        let (manifest, _) = export_state_sync_bundle(n.ledger, n.config.chain_id, "octLiteNodeBlood", 4096)
+        return RpcResponse { status: 200, body: encode_manifest_json(manifest) }
     }
     if method == "GET" && path.starts_with("/proof/account/") {
         let addr = path[15..path.len()].clone()

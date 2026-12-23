@@ -1,0 +1,127 @@
+// End-to-end tests for state-sync bundle export, chunk verification, and ledger restore.
+
+priv fn build_sample_ledger() -> Ledger fails { LedgerError } {
+    let ledger = Ledger.new()
+    ledger.credit("octAlice", 500000)
+    ledger.credit("octCarol", 120000)
+
+    let tx = Transaction {
+        from: "octAlice"
+        to_: "octBob"
+        amount: "75000"
+        nonce: 1
+        ou: "1000"
+        timestamp_json: "1700000000.0"
+        signature: "sig"
+        public_key: .None
+        message: .None
+        op_type: .Standard
+        encrypted_data: .None
+    }
+    let _ = ledger.apply_tx(tx)?
+    let _ = ledger.commit_epoch(1)
+    ledger
+}
+
+test "state sync export, manifest json, chunk verification, and restore roundtrip" {
+    let src = build_sample_ledger()?
+    let expected_root = std.enc.hex_32(src.state_root())
+
+    let cfg = default_config()
+    cfg.checkpoint_epoch = src.head_epoch
+    cfg.checkpoint_state_root = expected_root.clone()
+
+    let (manifest, chunks) = export_state_sync_bundle(
+        src,
+        cfg.chain_id,
+        "octExporter1111111111111111111111111111111111",
+        64,
+    )
+
+    assert manifest.epoch_id == 1
+    assert manifest.txid_hi == 1
+    assert manifest.state_root == expected_root
+    assert manifest.chunks.len() > 1
+    assert chunks.len() == manifest.chunks.len()
+
+    // Verify manifest survives JSON transport
+    let wire_json = encode_manifest_json(manifest)
+    let decoded_manifest = decode_manifest_json(wire_json)?
+    assert decoded_manifest == manifest
+
+    // Verify each individual chunk matches its manifest digest
+    for i in 0..decoded_manifest.chunks.len() {
+        assert verify_chunk_bytes(decoded_manifest.chunks[i], chunks[i].view_of())
+    }
+
+    // Restore full ledger from chunks and check accounts + state_root
+    let restored = restore_ledger_from_chunks(decoded_manifest, cfg, chunks)?
+    assert restored.head_epoch == 1
+    assert restored.txid_hi == 1
+    assert restored.get_account("octAlice").balance == 424000
+    assert restored.get_account("octAlice").nonce == 1
+    assert restored.get_account("octBob").balance == 75000
+    assert restored.get_account("octCarol").balance == 120000
+    assert std.enc.hex_32(restored.state_root()) == expected_root
+}
+
+test "state sync restore rejects corrupted chunk bytes" {
+    let src = build_sample_ledger()?
+    let cfg = default_config()
+    cfg.checkpoint_epoch = src.head_epoch
+    cfg.checkpoint_state_root = std.enc.hex_32(src.state_root())
+
+    let (manifest, chunks) = export_state_sync_bundle(src, cfg.chain_id, "octExporter", 64)
+    assert chunks.len() > 1
+
+    // Flip a byte in the first chunk
+    let corrupted = chunks[0]
+    let bad_chunk: Vec<u8> = Vec.with_capacity(corrupted.len())
+    for i in 0..corrupted.len() {
+        let b = if i == 0 { corrupted[i] ^ 0xffu8 } else { corrupted[i] }
+        bad_chunk.push(b)
+    }
+    let tampered: Vec<Vec<u8>> = []
+    tampered.push(move bad_chunk)
+    for i in 1..chunks.len() {
+        tampered.push(chunks[i].slice(0, chunks[i].len()))
+    }
+
+    let ok = try {
+        let _ = restore_ledger_from_chunks(manifest, cfg, tampered)?
+        true
+    } catch { SyncError { .. } => false }
+    assert !ok
+}
+
+test "state sync restore rejects mismatched checkpoint state_root" {
+    let src = build_sample_ledger()?
+    let cfg = default_config()
+    cfg.checkpoint_epoch = src.head_epoch
+    cfg.checkpoint_state_root = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    let (manifest, chunks) = export_state_sync_bundle(src, cfg.chain_id, "octExporter", 128)
+
+    let ok = try {
+        let _ = restore_ledger_from_chunks(manifest, cfg, chunks)?
+        true
+    } catch { SyncError { .. } => false }
+    assert !ok
+}
+
+test "state sync restore rejects missing chunk count" {
+    let src = build_sample_ledger()?
+    let cfg = default_config()
+    cfg.checkpoint_epoch = src.head_epoch
+    cfg.checkpoint_state_root = std.enc.hex_32(src.state_root())
+
+    let (manifest, chunks) = export_state_sync_bundle(src, cfg.chain_id, "octExporter", 64)
+    assert chunks.len() > 1
+    let _ = chunks.pop() catch { NotFound { .. } => [] }
+
+    let ok = try {
+        let _ = restore_ledger_from_chunks(manifest, cfg, chunks)?
+        true
+    } catch { SyncError { .. } => false }
+    assert !ok
+}

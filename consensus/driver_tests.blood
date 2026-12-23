@@ -1,0 +1,380 @@
+// Tests for consensus/driver.blood: OCE1 roundtrips, Ed25519 signing/verification
+// for Propose & RoundSync, timeout pacing, and Polka/Lock state transitions.
+
+priv fn drv_seed(k: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = k + i.to_u8()
+    }
+    s
+}
+
+priv fn drv_validator(k: u8, stake: u64) -> (ValidatorInfo, [u8; 32]) {
+    let seed = drv_seed(k)
+    let pk = std.crypto.ed25519_public(seed)
+    let addr = address_from_seed(seed)
+    (ValidatorInfo { address: addr, pubkey: pk, stake }, seed)
+}
+
+priv fn drv_eq32(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn drv_eq64(a: [u8; 64], b: [u8; 64]) -> bool {
+    for i in 0..64u64 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sample_header(proto: u16, creator: str, parent_commit: [u8; 32]) -> EpochHeader {
+    EpochHeader {
+        proto_version: proto
+        chain_id: "octra-test"
+        epoch_id: 42
+        prev_state_root: hash("prev", std.bytes.of_str("41").view_of())
+        tx_list_hash: tx_list_hash([])
+        receipt_root: receipt_root([])
+        proposed_state_root: hash("state", std.bytes.of_str("42").view_of())
+        parent_commit_hash: parent_commit
+        creator_addr: creator.clone()
+        txid_hi: 9001
+        ts_bits: 0x41D999999999999A
+    }
+}
+
+test "oce1 roundtrip: EpochHeader v4 and v3 legacy" {
+    let (v1, _s1) = drv_validator(1u8, 100)
+    let parent = hash("parent", std.bytes.of_str("p41").view_of())
+    let h4 = sample_header(PROTO_VERSION_CURRENT, v1.address, parent)
+
+    let enc4 = encode_epoch_header(h4) catch { OceError { .. } => { assert false; return } }
+    let dec4 = decode_epoch_header(enc4.view_of()) catch { OceError { .. } => { assert false; return } }
+    assert dec4.proto_version == PROTO_VERSION_CURRENT
+    assert dec4.chain_id == "octra-test"
+    assert dec4.epoch_id == 42
+    assert drv_eq32(dec4.prev_state_root, h4.prev_state_root)
+    assert drv_eq32(dec4.tx_list_hash, h4.tx_list_hash)
+    assert drv_eq32(dec4.receipt_root, h4.receipt_root)
+    assert drv_eq32(dec4.proposed_state_root, h4.proposed_state_root)
+    assert drv_eq32(dec4.parent_commit_hash, parent)
+    assert dec4.creator_addr == h4.creator_addr
+    assert dec4.txid_hi == 9001
+    assert dec4.ts_bits == 0x41D999999999999A
+
+    // Legacy v3 header omits parent_commit_hash on wire and decodes as nil_hash
+    let h3 = sample_header(PROTO_VERSION_LEGACY, v1.address, nil_hash())
+    let enc3 = encode_epoch_header(h3) catch { OceError { .. } => { assert false; return } }
+    assert enc3.len() + 32 == enc4.len()
+    let dec3 = decode_epoch_header(enc3.view_of()) catch { OceError { .. } => { assert false; return } }
+    assert dec3.proto_version == PROTO_VERSION_LEGACY
+    assert is_nil(dec3.parent_commit_hash)
+
+    // Legacy v3 with non-nil parent_commit_hash must fail encoding
+    let bad_h3 = sample_header(PROTO_VERSION_LEGACY, v1.address, parent)
+    let bad_res = try encode_epoch_header(bad_h3)
+    assert bad_res.is_err()
+
+    // Non-finite timestamp (NaN bits) must fail encoding
+    let nan_h = EpochHeader {
+        proto_version: PROTO_VERSION_CURRENT
+        chain_id: "octra-test"
+        epoch_id: 1
+        prev_state_root: nil_hash()
+        tx_list_hash: nil_hash()
+        receipt_root: nil_hash()
+        proposed_state_root: nil_hash()
+        parent_commit_hash: nil_hash()
+        creator_addr: v1.address.clone()
+        txid_hi: 0
+        ts_bits: 0x7FF8000000000000
+    }
+    let nan_res = try encode_epoch_header(nan_h)
+    assert nan_res.is_err()
+}
+
+test "oce1 roundtrip: Vote, Propose, CommitCertificate, and RoundSync" {
+    let (v1, s1) = drv_validator(10u8, 100)
+    let (v2, s2) = drv_validator(20u8, 100)
+    let a1 = v1.address.clone()
+    let a2 = v2.address.clone()
+    let header = sample_header(PROTO_VERSION_CURRENT, a1, nil_hash())
+    let pid = proposal_id(header)
+
+    // Vote roundtrip
+    let vote = sign_vote(Vote {
+        chain_id: "octra-test"
+        epoch_id: 42
+        round: 3
+        vote_type: .Precommit
+        proposal_id: pid
+        validator: a1.clone()
+        signature: [0u8; 64]
+    }, s1)
+    let enc_v = encode_vote(vote)
+    let dec_v = decode_vote(enc_v.view_of()) catch { OceError { .. } => { assert false; return } }
+    assert dec_v.chain_id == vote.chain_id
+    assert dec_v.epoch_id == 42
+    assert dec_v.round == 3
+    assert dec_v.vote_type == .Precommit
+    assert drv_eq32(dec_v.proposal_id, pid)
+    assert dec_v.validator == a1
+    assert drv_eq64(dec_v.signature, vote.signature)
+
+    // Propose roundtrip (with valid_round = Some(1))
+    let prop = sign_propose(Propose {
+        chain_id: "octra-test"
+        epoch_id: 42
+        round: 3
+        valid_round: .Some(1)
+        header: sample_header(PROTO_VERSION_CURRENT, a1, nil_hash())
+        signature: [0u8; 64]
+    }, s1)
+    let enc_p = encode_propose(prop) catch { OceError { .. } => { assert false; return } }
+    let dec_p = decode_propose(enc_p.view_of()) catch { OceError { .. } => { assert false; return } }
+    assert dec_p.chain_id == "octra-test"
+    assert dec_p.epoch_id == 42
+    assert dec_p.round == 3
+    assert dec_p.valid_round == .Some(1)
+    assert drv_eq32(proposal_id(dec_p.header), pid)
+    assert drv_eq64(dec_p.signature, prop.signature)
+
+    // CommitCertificate roundtrip
+    let vote2 = sign_vote(Vote {
+        chain_id: "octra-test"
+        epoch_id: 42
+        round: 3
+        vote_type: .Precommit
+        proposal_id: pid
+        validator: a2.clone()
+        signature: [0u8; 64]
+    }, s2)
+    let cert = CommitCertificate {
+        chain_id: "octra-test"
+        epoch_id: 42
+        commit_round: 3
+        proposal_id: pid
+        header: sample_header(PROTO_VERSION_CURRENT, a1, nil_hash())
+        precommits: [move vote, move vote2]
+    }
+    let enc_c = encode_commit_certificate(cert) catch { OceError { .. } => { assert false; return } }
+    let dec_c = decode_commit_certificate(enc_c.view_of()) catch { OceError { .. } => { assert false; return } }
+    assert dec_c.chain_id == "octra-test"
+    assert dec_c.epoch_id == 42
+    assert dec_c.commit_round == 3
+    assert drv_eq32(dec_c.proposal_id, pid)
+    assert dec_c.precommits.len() == 2
+    assert dec_c.precommits[0].validator == a1
+    assert dec_c.precommits[1].validator == a2
+
+    // RoundSync roundtrip
+    let rs = sign_round_sync(RoundSync {
+        chain_id: "octra-test"
+        epoch_id: 42
+        round: 5
+        step: .Prevote
+        request: true
+        validator: a1.clone()
+        signature: [0u8; 64]
+    }, s1)
+    let enc_rs = encode_round_sync(rs) catch { OceError { .. } => { assert false; return } }
+    let dec_rs = decode_round_sync(enc_rs.view_of()) catch { OceError { .. } => { assert false; return } }
+    assert dec_rs.chain_id == "octra-test"
+    assert dec_rs.epoch_id == 42
+    assert dec_rs.round == 5
+    assert dec_rs.step == .Prevote
+    assert dec_rs.request == true
+    assert dec_rs.validator == a1
+    assert drv_eq64(dec_rs.signature, rs.signature)
+
+    // Trailing byte rejection
+    let padded = enc_rs.clone()
+    padded.push(0xFFu8)
+    let trail_res = try decode_round_sync(padded.view_of())
+    assert trail_res.is_err()
+}
+
+test "ed25519 sign and verify for Propose and RoundSync" {
+    let (v1, s1) = drv_validator(31u8, 100)
+    let (v2, s2) = drv_validator(32u8, 100)
+    let a1 = v1.address.clone()
+    let a2 = v2.address.clone()
+    let vs = ValidatorSet.new([move v1, move v2])
+
+    // Valid Propose signature
+    let prop = sign_propose(Propose {
+        chain_id: "octra-main"
+        epoch_id: 100
+        round: 0
+        valid_round: .None
+        header: sample_header(PROTO_VERSION_CURRENT, a1, nil_hash())
+        signature: [0u8; 64]
+    }, s1)
+    assert verify_propose_sig(vs, prop)
+    assert !verify_propose_sig_by(vs, a2, prop)
+
+    // Tampered Propose round fails verification
+    let bad_prop = Propose {
+        chain_id: prop.chain_id.clone()
+        epoch_id: prop.epoch_id
+        round: 1
+        valid_round: prop.valid_round
+        header: sample_header(PROTO_VERSION_CURRENT, a1, nil_hash())
+        signature: prop.signature
+    }
+    assert !verify_propose_sig(vs, bad_prop)
+
+    // Reproposal signed by a2 (different from header creator a1)
+    let reprop = sign_propose(Propose {
+        chain_id: "octra-main"
+        epoch_id: 100
+        round: 2
+        valid_round: .Some(0)
+        header: sample_header(PROTO_VERSION_CURRENT, a1, nil_hash())
+        signature: [0u8; 64]
+    }, s2)
+    assert verify_propose_sig_by(vs, a2, reprop)
+    assert !verify_propose_sig(vs, reprop)
+
+    // RoundSync sign/verify & domain separation check
+    let rs = sign_round_sync(RoundSync {
+        chain_id: "octra-main"
+        epoch_id: 100
+        round: 2
+        step: .Precommit
+        request: false
+        validator: a2.clone()
+        signature: [0u8; 64]
+    }, s2)
+    assert verify_round_sync_sig(vs, rs)
+
+    // Flipping request bit changes round_sync_sign_bytes and invalidates signature
+    let rs_flipped = RoundSync {
+        chain_id: rs.chain_id.clone()
+        epoch_id: rs.epoch_id
+        round: rs.round
+        step: rs.step
+        request: true
+        validator: rs.validator.clone()
+        signature: rs.signature
+    }
+    assert !drv_eq32(round_sync_sign_bytes(rs), round_sync_sign_bytes(rs_flipped))
+    assert !verify_round_sync_sig(vs, rs_flipped)
+
+    // Unknown validator fails verification
+    let (_v3, s3) = drv_validator(33u8, 100)
+    let rs_unknown = sign_round_sync(RoundSync {
+        chain_id: "octra-main"
+        epoch_id: 100
+        round: 2
+        step: .Propose
+        request: true
+        validator: address_from_seed(s3)
+        signature: [0u8; 64]
+    }, s3)
+    assert !verify_round_sync_sig(vs, rs_unknown)
+}
+
+test "timeout pacing, exponential backoff, and PacePlan" {
+    let cfg = TimeoutConfig.default()
+
+    // Linear round progression: timeout_base_ms + round * timeout_round_ms
+    assert propose_timeout_ms(cfg, 0) == 15000
+    assert propose_timeout_ms(cfg, 3) == 18000
+    assert step_timeout_ms(cfg, .Propose, 2) == 17000
+    assert step_timeout_ms(cfg, .Prevote, 0) == 3000
+    assert step_timeout_ms(cfg, .Prevote, 4) == 7000
+    assert step_timeout_ms(cfg, .Precommit, 5) == 8000
+    assert step_timeout_ms(cfg, .Committed, 5) == 0
+
+    // Caps are respected on high rounds
+    assert propose_timeout_ms(cfg, 1000) == MAX_PROPOSE_TIMEOUT_MS
+    assert step_timeout_ms(cfg, .Prevote, 1000) == MAX_TIMEOUT_MS
+
+    // Exponential backoff doubles per round and caps properly
+    assert backoff_timeout_ms(cfg, .Prevote, 0) == 3000
+    assert backoff_timeout_ms(cfg, .Prevote, 1) == 6000
+    assert backoff_timeout_ms(cfg, .Prevote, 2) == 12000
+    assert backoff_timeout_ms(cfg, .Prevote, 3) == 24000
+    assert backoff_timeout_ms(cfg, .Prevote, 20) == MAX_TIMEOUT_MS
+    assert backoff_timeout_ms(cfg, .Propose, 1) == 30000
+    assert backoff_timeout_ms(cfg, .Propose, 10) == MAX_PROPOSE_TIMEOUT_MS
+
+    // PacePlan (c_pace.ml): suppresses tiny remaining <= 100ms, tracks remaining accurately
+    let none_plan = PacePlan.make(10, 1, 1000000000, 950000000, 100000000, 50000000)
+    assert none_plan.is_none()
+
+    let some_plan = PacePlan.make(10, 1, 1000000000, 900000000, 500000000, 200000000)
+    assert some_plan.is_some()
+    // target = 1_400_000_000, since_start = 400_000_000 > delay 200_000_000 => until = 1_400_000_000
+    assert pace_remaining_ns(some_plan, 10, 1, 1100000000) == 300000000
+    assert pace_remaining_ns(some_plan, 10, 1, 1500000000) == 0
+    // Wrong height or generation yields 0
+    assert pace_remaining_ns(some_plan, 11, 1, 1100000000) == 0
+    assert pace_remaining_ns(some_plan, 10, 2, 1100000000) == 0
+
+    // Protocol activation helper
+    assert proto_version_at(100, 99) == PROTO_VERSION_LEGACY
+    assert proto_version_at(100, 100) == PROTO_VERSION_CURRENT
+    assert supported_proto_version(PROTO_VERSION_LEGACY)
+    assert supported_proto_version(PROTO_VERSION_CURRENT)
+    assert !supported_proto_version(2)
+}
+
+test "polka and lock state transitions enforce Tendermint BFT safety" {
+    let st = LockState.new()
+    let pid_a = hash("prop", std.bytes.of_str("A").view_of())
+    let pid_b = hash("prop", std.bytes.of_str("B").view_of())
+
+    // Unlocked initially: any proposal is allowed
+    assert st.lock_allows(0, pid_a, .None)
+    assert st.lock_allows(0, pid_b, .None)
+    assert st.reproposal_target().is_none()
+
+    // Nil polka is ignored
+    assert !st.record_polka(0, nil_hash(), true)
+    assert st.locked_round.is_none()
+    assert st.valid_round.is_none()
+
+    // Polka on A at round 0 locks and sets valid_round = 0
+    assert st.record_polka(0, pid_a, true)
+    assert st.locked_round == .Some(0)
+    assert st.valid_round == .Some(0)
+    assert match st.reproposal_target() {
+        .Some((vp, vr)) => drv_eq32(vp, pid_a) && vr == 0
+        .None => false
+    }
+
+    // In round 1: A is allowed, B without valid_round is rejected, B with vr=0 (<= locked_round) is rejected
+    assert st.lock_allows(1, pid_a, .None)
+    assert !st.lock_allows(1, pid_b, .None)
+    assert !st.lock_allows(1, pid_b, .Some(0))
+    assert !valid_round_well_formed(1, .Some(1))
+    assert valid_round_well_formed(2, .Some(1))
+
+    // Polka on B observed at round 1 (without locking yet) updates valid_round to 1
+    assert st.record_polka(1, pid_b, false)
+    assert st.locked_round == .Some(0)
+    assert st.valid_round == .Some(1)
+
+    // In round 2: B with valid_round = Some(1) (> locked_round 0, < round 2) IS allowed and can unlock
+    assert st.lock_allows(2, pid_b, .Some(1))
+    assert !st.lock_allows(1, pid_b, .Some(1))
+    assert st.unlock_if_newer_polka(2, pid_b, .Some(1))
+    assert st.locked_round.is_none()
+    assert st.locked_proposal.is_none()
+
+    // Re-locking on B at round 2 updates locked_round and valid_round
+    assert st.record_polka(2, pid_b, true)
+    assert st.locked_round == .Some(2)
+    assert st.valid_round == .Some(2)
+    assert st.lock_allows(3, pid_b, .None)
+    assert !st.lock_allows(3, pid_a, .Some(0))
+}

@@ -1,0 +1,702 @@
+// BFT consensus driver mechanics: OCE1 codec, Propose/RoundSync signing,
+// round pacing & backoff timeouts, and Polka/Lock state tracking.
+// Ported from lite_node/lib/consensus/{c_codec,c_pace,c_protocol,c_hash,c_engine}.ml.
+
+pub const MAX_CHAIN_ID_BYTES: u64 = 128
+pub const MAX_ADDR_BYTES: u64 = 128
+pub const MAX_SIGNATURE_BYTES: u64 = 64
+pub const MAX_ROUND: u32 = 1000000
+pub const MAX_VALIDATORS: u64 = 4096
+
+pub const DEFAULT_TIMEOUT_BASE_MS: u64 = 3000
+pub const DEFAULT_PROPOSE_TIMEOUT_MS: u64 = 15000
+pub const DEFAULT_TIMEOUT_ROUND_MS: u64 = 1000
+pub const MAX_TIMEOUT_MS: u64 = 120000
+pub const MAX_PROPOSE_TIMEOUT_MS: u64 = 300000
+pub const PROPOSAL_WAIT_BUDGET_MS: u64 = 15000
+pub const PACE_MIN_REMAINING_NS: u64 = 100000000
+
+// ---------------------------------------------------------------------------
+// Protocol version helpers (c_protocol.ml)
+// ---------------------------------------------------------------------------
+
+pub fn supported_proto_version(version: u16) -> bool {
+    version == PROTO_VERSION_LEGACY || version == PROTO_VERSION_CURRENT
+}
+
+pub fn proto_version_at(activation_epoch: u64, epoch_id: u64) -> u16 {
+    if epoch_id < activation_epoch {
+        PROTO_VERSION_LEGACY
+    } else {
+        PROTO_VERSION_CURRENT
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RoundStep & VoteType wire tags + RoundSync message
+// ---------------------------------------------------------------------------
+
+pub fn vote_type_of_u8(b: u8) -> VoteType fails { OceError } {
+    if b == 1u8 {
+        return .Prevote
+    }
+    if b == 2u8 {
+        return .Precommit
+    }
+    fail OceError { msg: "consensus codec: invalid vote_type tag" }
+}
+
+pub fn round_step_to_u8(step: RoundStep) -> u8 {
+    match step {
+        .Propose => 1u8
+        .Prevote => 2u8
+        .Precommit => 3u8
+        .Committed => 4u8
+    }
+}
+
+pub fn round_step_of_u8(b: u8) -> RoundStep fails { OceError } {
+    if b == 1u8 {
+        return .Propose
+    }
+    if b == 2u8 {
+        return .Prevote
+    }
+    if b == 3u8 {
+        return .Precommit
+    }
+    fail OceError { msg: "consensus codec: invalid round_step tag" }
+}
+
+pub struct RoundSync {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub round: u32
+    pub step: RoundStep
+    pub request: bool
+    pub validator: str
+    pub signature: [u8; 64]
+}
+
+// ---------------------------------------------------------------------------
+// Internal OCE1 helpers
+// ---------------------------------------------------------------------------
+
+priv fn drv_hash32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_str_limited(mut r: OceReader, max: u64) -> str fails { OceError } {
+    let b = r.get_bytes_limited(max)?
+    std.text.from_utf8(b) catch {
+        std.Malformed { .. } => fail OceError { msg: "consensus codec: invalid utf8 string" }
+    }
+}
+
+priv fn read_round(mut r: OceReader) -> u32 fails { OceError } {
+    let round = r.get_u32()?
+    if round > MAX_ROUND {
+        fail OceError { msg: "consensus codec: round out of range" }
+    }
+    round
+}
+
+priv fn read_opt_round(mut r: OceReader) -> Option<u32> fails { OceError } {
+    let tag = r.get_u8()?
+    if tag == 0u8 {
+        return .None
+    }
+    if tag == 1u8 {
+        let round = read_round(mut r)?
+        return .Some(round)
+    }
+    fail OceError { msg: "consensus codec: invalid option tag" }
+}
+
+priv fn read_exact_sig64(mut r: OceReader) -> [u8; 64] fails { OceError } {
+    let b = r.get_bytes_limited(MAX_SIGNATURE_BYTES)?
+    if b.len() != MAX_SIGNATURE_BYTES {
+        fail OceError { msg: "consensus codec: bad signature length" }
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        out[i] = b[i]
+    }
+    out
+}
+
+priv fn check_no_trailing(r: OceReader) fails { OceError } {
+    if r.remaining() != 0 {
+        fail OceError { msg: "consensus codec: trailing bytes" }
+    }
+}
+
+priv fn is_finite_f64_bits(bits: u64) -> bool {
+    ((bits >> 52) & 0x7FF) != 0x7FF
+}
+
+// ---------------------------------------------------------------------------
+// OCE1 binary encode / decode (c_codec.ml)
+// ---------------------------------------------------------------------------
+
+pub fn encode_epoch_header_into(mut w: OceWriter, h: EpochHeader) fails { OceError } {
+    if !supported_proto_version(h.proto_version) {
+        fail OceError { msg: "consensus codec: unsupported epoch header protocol" }
+    }
+    if h.proto_version == PROTO_VERSION_LEGACY && !is_nil(h.parent_commit_hash) {
+        fail OceError { msg: "consensus codec: legacy epoch header has parent commit" }
+    }
+    if !is_finite_f64_bits(h.ts_bits) {
+        fail OceError { msg: "consensus codec: epoch_header timestamp is not finite" }
+    }
+    w.put_u16(h.proto_version)
+    w.put_str(h.chain_id)
+    w.put_u64(h.epoch_id)
+    w.put_hash32(h.prev_state_root)
+    w.put_hash32(h.tx_list_hash)
+    w.put_hash32(h.receipt_root)
+    w.put_hash32(h.proposed_state_root)
+    if h.proto_version == PROTO_VERSION_CURRENT {
+        w.put_hash32(h.parent_commit_hash)
+    }
+    w.put_str(h.creator_addr)
+    w.put_u64(h.txid_hi)
+    w.put_u64(h.ts_bits)
+}
+
+pub fn decode_epoch_header_from(mut r: OceReader) -> EpochHeader fails { OceError } {
+    let proto_version = r.get_u16()?
+    if !supported_proto_version(proto_version) {
+        fail OceError { msg: "consensus codec: unsupported epoch header protocol" }
+    }
+    let chain_id = read_str_limited(mut r, MAX_CHAIN_ID_BYTES)?
+    let epoch_id = r.get_u64()?
+    let prev_state_root = r.get_hash32()?
+    let tx_list_hash = r.get_hash32()?
+    let receipt_root = r.get_hash32()?
+    let proposed_state_root = r.get_hash32()?
+    let parent_commit_hash = if proto_version == PROTO_VERSION_LEGACY {
+        nil_hash()
+    } else {
+        r.get_hash32()?
+    }
+    let creator_addr = read_str_limited(mut r, MAX_ADDR_BYTES)?
+    let txid_hi = r.get_u64()?
+    let ts_bits = r.get_u64()?
+    if !is_finite_f64_bits(ts_bits) {
+        fail OceError { msg: "consensus codec: epoch_header timestamp is not finite" }
+    }
+    EpochHeader {
+        proto_version
+        chain_id
+        epoch_id
+        prev_state_root
+        tx_list_hash
+        receipt_root
+        proposed_state_root
+        parent_commit_hash
+        creator_addr
+        txid_hi
+        ts_bits
+    }
+}
+
+pub fn encode_epoch_header(h: EpochHeader) -> Vec<u8> fails { OceError } {
+    let w = OceWriter.new()
+    encode_epoch_header_into(mut w, h)?
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_epoch_header(payload: [u8]) -> EpochHeader fails { OceError } {
+    let r = OceReader.from_bytes(payload)
+    let h = decode_epoch_header_from(mut r)?
+    check_no_trailing(r)?
+    h
+}
+
+pub fn encode_vote_into(mut w: OceWriter, v: Vote) {
+    w.put_str(v.chain_id)
+    w.put_u64(v.epoch_id)
+    w.put_u32(v.round)
+    w.put_u8(vote_type_to_u8(v.vote_type))
+    w.put_hash32(v.proposal_id)
+    w.put_str(v.validator)
+    w.put_bytes(v.signature)
+}
+
+pub fn decode_vote_from(mut r: OceReader) -> Vote fails { OceError } {
+    let chain_id = read_str_limited(mut r, MAX_CHAIN_ID_BYTES)?
+    let epoch_id = r.get_u64()?
+    let round = read_round(mut r)?
+    let vote_type = vote_type_of_u8(r.get_u8()?)?
+    let proposal_id = r.get_hash32()?
+    let validator = read_str_limited(mut r, MAX_ADDR_BYTES)?
+    let signature = read_exact_sig64(mut r)?
+    Vote {
+        chain_id
+        epoch_id
+        round
+        vote_type
+        proposal_id
+        validator
+        signature
+    }
+}
+
+pub fn encode_vote(v: Vote) -> Vec<u8> {
+    let w = OceWriter.new()
+    encode_vote_into(mut w, v)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_vote(payload: [u8]) -> Vote fails { OceError } {
+    let r = OceReader.from_bytes(payload)
+    let v = decode_vote_from(mut r)?
+    check_no_trailing(r)?
+    v
+}
+
+pub fn encode_propose(p: Propose) -> Vec<u8> fails { OceError } {
+    if !supported_proto_version(p.header.proto_version) {
+        fail OceError { msg: "consensus codec: proposal protocol mismatch" }
+    }
+    let w = OceWriter.new()
+    w.put_str(p.chain_id)
+    w.put_u64(p.epoch_id)
+    w.put_u32(p.round)
+    w.put_opt_u32(p.valid_round)
+    encode_epoch_header_into(mut w, p.header)?
+    w.put_bytes(p.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_propose(payload: [u8]) -> Propose fails { OceError } {
+    let r = OceReader.from_bytes(payload)
+    let chain_id = read_str_limited(mut r, MAX_CHAIN_ID_BYTES)?
+    let epoch_id = r.get_u64()?
+    let round = read_round(mut r)?
+    let valid_round = read_opt_round(mut r)?
+    let header = decode_epoch_header_from(mut r)?
+    let signature = read_exact_sig64(mut r)?
+    check_no_trailing(r)?
+    Propose {
+        chain_id
+        epoch_id
+        round
+        valid_round
+        header
+        signature
+    }
+}
+
+pub fn encode_commit_certificate(cert: CommitCertificate) -> Vec<u8> fails { OceError } {
+    let w = OceWriter.new()
+    w.put_str(cert.chain_id)
+    w.put_u64(cert.epoch_id)
+    w.put_u32(cert.commit_round)
+    encode_epoch_header_into(mut w, cert.header)?
+    w.put_hash32(cert.proposal_id)
+    w.put_u32(cert.precommits.len().to_u32())
+    for i in 0..cert.precommits.len() {
+        encode_vote_into(mut w, cert.precommits[i])
+    }
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_commit_certificate(payload: [u8]) -> CommitCertificate fails { OceError } {
+    let r = OceReader.from_bytes(payload)
+    let chain_id = read_str_limited(mut r, MAX_CHAIN_ID_BYTES)?
+    let epoch_id = r.get_u64()?
+    let commit_round = read_round(mut r)?
+    let header = decode_epoch_header_from(mut r)?
+    let proposal_id = r.get_hash32()?
+    let count = r.get_u32()?.to_u64()
+    if count > MAX_VALIDATORS {
+        fail OceError { msg: "consensus codec: precommit count exceeds limit" }
+    }
+    let precommits: Vec<Vote> = Vec.with_capacity(count)
+    for _ in 0..count {
+        precommits.push(decode_vote_from(mut r)?)
+    }
+    check_no_trailing(r)?
+    CommitCertificate {
+        chain_id
+        epoch_id
+        commit_round
+        proposal_id
+        header
+        precommits
+    }
+}
+
+pub fn encode_round_sync(sync: RoundSync) -> Vec<u8> fails { OceError } {
+    if sync.step == .Committed {
+        fail OceError { msg: "consensus codec: committed step invalid for round_sync" }
+    }
+    let w = OceWriter.new()
+    w.put_str(sync.chain_id)
+    w.put_u64(sync.epoch_id)
+    w.put_u32(sync.round)
+    w.put_u8(round_step_to_u8(sync.step))
+    w.put_bool(sync.request)
+    w.put_str(sync.validator)
+    w.put_bytes(sync.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_round_sync(payload: [u8]) -> RoundSync fails { OceError } {
+    let r = OceReader.from_bytes(payload)
+    let chain_id = read_str_limited(mut r, MAX_CHAIN_ID_BYTES)?
+    let epoch_id = r.get_u64()?
+    let round = read_round(mut r)?
+    let step = round_step_of_u8(r.get_u8()?)?
+    let request = r.get_bool()?
+    let validator = read_str_limited(mut r, MAX_ADDR_BYTES)?
+    let signature = read_exact_sig64(mut r)?
+    check_no_trailing(r)?
+    RoundSync {
+        chain_id
+        epoch_id
+        round
+        step
+        request
+        validator
+        signature
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signing & Ed25519 verification for Propose and RoundSync (c_hash.ml)
+// ---------------------------------------------------------------------------
+
+pub fn round_sync_sign_bytes(sync: RoundSync) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(sync.chain_id)
+    w.put_u64(sync.epoch_id)
+    w.put_u32(sync.round)
+    w.put_u8(round_step_to_u8(sync.step))
+    w.put_bool(sync.request)
+    w.put_str(sync.validator)
+    hash("octra:round_sync:v1", w.as_bytes())
+}
+
+pub fn sign_round_sync(sync: RoundSync, seed: [u8; 32]) -> RoundSync {
+    let msg = round_sync_sign_bytes(sync)
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+    RoundSync {
+        chain_id: sync.chain_id.clone()
+        epoch_id: sync.epoch_id
+        round: sync.round
+        step: sync.step
+        request: sync.request
+        validator: sync.validator.clone()
+        signature: sig
+    }
+}
+
+pub fn verify_round_sync_sig(vs: ValidatorSet, sync: RoundSync) -> bool {
+    let info = match vs.find(sync.validator) {
+        .Some(i) => i
+        .None => return false
+    }
+    let msg = round_sync_sign_bytes(sync)
+    match std.crypto.ed25519_verify_bytes(info.pubkey, msg, sync.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+priv fn clone_header(h: EpochHeader) -> EpochHeader {
+    EpochHeader {
+        proto_version: h.proto_version
+        chain_id: h.chain_id.clone()
+        epoch_id: h.epoch_id
+        prev_state_root: h.prev_state_root
+        tx_list_hash: h.tx_list_hash
+        receipt_root: h.receipt_root
+        proposed_state_root: h.proposed_state_root
+        parent_commit_hash: h.parent_commit_hash
+        creator_addr: h.creator_addr.clone()
+        txid_hi: h.txid_hi
+        ts_bits: h.ts_bits
+    }
+}
+
+pub fn sign_propose(p: Propose, seed: [u8; 32]) -> Propose {
+    let msg = propose_sign_bytes(p)
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+    Propose {
+        chain_id: p.chain_id.clone()
+        epoch_id: p.epoch_id
+        round: p.round
+        valid_round: p.valid_round
+        header: clone_header(p.header)
+        signature: sig
+    }
+}
+
+pub fn verify_propose_sig_by(vs: ValidatorSet, proposer_addr: str, p: Propose) -> bool {
+    let info = match vs.find(proposer_addr) {
+        .Some(i) => i
+        .None => return false
+    }
+    let msg = propose_sign_bytes(p)
+    match std.crypto.ed25519_verify_bytes(info.pubkey, msg, p.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn verify_propose_sig(vs: ValidatorSet, p: Propose) -> bool {
+    verify_propose_sig_by(vs, p.header.creator_addr, p)
+}
+
+// ---------------------------------------------------------------------------
+// Round pacing & timeout calculator (c_pace.ml + c_engine.ml)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TimeoutConfig {
+    pub timeout_base_ms: u64
+    pub propose_timeout_ms: u64
+    pub timeout_round_ms: u64
+    pub max_timeout_ms: u64
+    pub max_propose_timeout_ms: u64
+}
+
+pub fn TimeoutConfig.default() -> TimeoutConfig {
+    TimeoutConfig {
+        timeout_base_ms: DEFAULT_TIMEOUT_BASE_MS
+        propose_timeout_ms: DEFAULT_PROPOSE_TIMEOUT_MS
+        timeout_round_ms: DEFAULT_TIMEOUT_ROUND_MS
+        max_timeout_ms: MAX_TIMEOUT_MS
+        max_propose_timeout_ms: MAX_PROPOSE_TIMEOUT_MS
+    }
+}
+
+pub fn propose_timeout_ms(cfg: TimeoutConfig, round: u32) -> u64 {
+    let base = std.num.max(cfg.propose_timeout_ms, PROPOSAL_WAIT_BUDGET_MS)
+    let raw = base + round.to_u64() * cfg.timeout_round_ms
+    std.num.min(cfg.max_propose_timeout_ms, raw)
+}
+
+pub fn step_timeout_ms(cfg: TimeoutConfig, step: RoundStep, round: u32) -> u64 {
+    match step {
+        .Propose => propose_timeout_ms(cfg, round)
+        .Prevote => {
+            let raw = cfg.timeout_base_ms + round.to_u64() * cfg.timeout_round_ms
+            std.num.min(cfg.max_timeout_ms, raw)
+        }
+        .Precommit => {
+            let raw = cfg.timeout_base_ms + round.to_u64() * cfg.timeout_round_ms
+            std.num.min(cfg.max_timeout_ms, raw)
+        }
+        .Committed => 0
+    }
+}
+
+pub fn backoff_timeout_ms(cfg: TimeoutConfig, step: RoundStep, round: u32) -> u64 {
+    let shift = std.num.min(round.to_u64(), 10)
+    match step {
+        .Propose => {
+            let base = std.num.max(cfg.propose_timeout_ms, PROPOSAL_WAIT_BUDGET_MS)
+            std.num.min(cfg.max_propose_timeout_ms, base << shift)
+        }
+        .Prevote => std.num.min(cfg.max_timeout_ms, cfg.timeout_base_ms << shift)
+        .Precommit => std.num.min(cfg.max_timeout_ms, cfg.timeout_base_ms << shift)
+        .Committed => 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PacePlan {
+    pub height: u64
+    pub generation: u32
+    pub until_ns: u64
+}
+
+pub fn PacePlan.make(
+    height: u64,
+    generation: u32,
+    now_ns: u64,
+    started_ns: u64,
+    interval_ns: u64,
+    delay_ns: u64,
+) -> Option<PacePlan> {
+    let target = started_ns + interval_ns
+    let since_start = if target > now_ns { target - now_ns } else { 0 }
+    let remaining = std.num.max(delay_ns, since_start)
+    if remaining <= PACE_MIN_REMAINING_NS {
+        return .None
+    }
+    .Some(PacePlan {
+        height
+        generation
+        until_ns: now_ns + remaining
+    })
+}
+
+pub fn PacePlan.is_current(p: PacePlan, height: u64, generation: u32) -> bool {
+    p.height == height && p.generation == generation
+}
+
+pub fn pace_remaining_ns(plan: Option<PacePlan>, height: u64, generation: u32, now_ns: u64) -> u64 {
+    match plan {
+        .Some(p) => {
+            if p.is_current(height, generation) && p.until_ns > now_ns {
+                p.until_ns - now_ns
+            } else {
+                0
+            }
+        }
+        .None => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Polka / Lock state tracking (c_engine.ml Tendermint BFT safety)
+// ---------------------------------------------------------------------------
+
+pub struct LockState {
+    pub locked_round: Option<u32>
+    pub locked_proposal: Option<[u8; 32]>
+    pub valid_round: Option<u32>
+    pub valid_proposal: Option<[u8; 32]>
+    pub polkas: Map<u32, [u8; 32]>
+}
+
+pub fn LockState.new() -> LockState {
+    LockState {
+        locked_round: .None
+        locked_proposal: .None
+        valid_round: .None
+        valid_proposal: .None
+        polkas: Map.new()
+    }
+}
+
+pub fn valid_round_well_formed(round: u32, valid_round: Option<u32>) -> bool {
+    match valid_round {
+        .None => true
+        .Some(vr) => vr < round
+    }
+}
+
+pub fn LockState.record_polka(
+    mut st: LockState,
+    round: u32,
+    proposal_id: [u8; 32],
+    lock_now: bool,
+) -> bool {
+    if is_nil(proposal_id) {
+        return false
+    }
+    st.polkas.insert(round, proposal_id)
+
+    let should_update_valid = match st.valid_round {
+        .None => true
+        .Some(vr) => round > vr
+    }
+    let above_lock = match st.locked_round {
+        .None => true
+        .Some(lr) => round >= lr
+    }
+    if should_update_valid && above_lock {
+        st.valid_round = .Some(round)
+        st.valid_proposal = .Some(proposal_id)
+    }
+
+    if lock_now {
+        let should_lock = match st.locked_round {
+            .None => true
+            .Some(lr) => round >= lr
+        }
+        if should_lock {
+            st.locked_round = .Some(round)
+            st.locked_proposal = .Some(proposal_id)
+        }
+    }
+    true
+}
+
+pub fn LockState.lock_allows(
+    st: LockState,
+    current_round: u32,
+    proposal_id: [u8; 32],
+    valid_round: Option<u32>,
+) -> bool {
+    let lr = match st.locked_round {
+        .None => return true
+        .Some(r) => r
+    }
+    let locked_pid = match st.locked_proposal {
+        .None => return true
+        .Some(p) => p
+    }
+    if drv_hash32_eq(proposal_id, locked_pid) {
+        return true
+    }
+    let vr = match valid_round {
+        .None => return false
+        .Some(r) => r
+    }
+    if vr <= lr || vr >= current_round {
+        return false
+    }
+    match st.polkas.lookup(vr) {
+        .Some(polka_pid) => drv_hash32_eq(polka_pid, proposal_id)
+        .None => false
+    }
+}
+
+pub fn LockState.unlock_if_newer_polka(
+    mut st: LockState,
+    current_round: u32,
+    proposal_id: [u8; 32],
+    valid_round: Option<u32>,
+) -> bool {
+    let lr = match st.locked_round {
+        .None => return false
+        .Some(r) => r
+    }
+    let locked_pid = match st.locked_proposal {
+        .None => return false
+        .Some(p) => p
+    }
+    if drv_hash32_eq(proposal_id, locked_pid) {
+        return false
+    }
+    let vr = match valid_round {
+        .None => return false
+        .Some(r) => r
+    }
+    if vr <= lr || vr >= current_round {
+        return false
+    }
+    match st.polkas.lookup(vr) {
+        .Some(polka_pid) => {
+            if drv_hash32_eq(polka_pid, proposal_id) {
+                st.locked_round = .None
+                st.locked_proposal = .None
+                return true
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+pub fn LockState.reproposal_target(st: LockState) -> Option<([u8; 32], u32)> {
+    match st.valid_round {
+        .None => .None
+        .Some(vr) => match st.valid_proposal {
+            .None => .None
+            .Some(vp) => .Some((vp, vr))
+        }
+    }
+}

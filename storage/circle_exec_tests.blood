@@ -1,0 +1,294 @@
+// Tests for Circle runtime state, assets, sealed slots, key grants, and transport state machine.
+
+test "circle deploy, assets, and reserved key rejection" {
+    let store = CircleStore.new()
+    store.deploy_circle("circle-1", "octOwner1", "hash_prog_1")?
+
+    // Duplicate deploy fails
+    let dup_code = try {
+        store.deploy_circle("circle-1", "octOwner1", "hash_prog_2")?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert dup_code == "circle_already_exists"
+
+    // Owner can put assets
+    store.put_asset(CircleAssetPut {
+        circle_id: "circle-1"
+        caller: "octOwner1"
+        asset_key: "index.html"
+        asset_value: "<h1>hello</h1>"
+    })?
+    assert store.get_asset("circle-1", "index.html") == .Some("<h1>hello</h1>")
+
+    // Non-owner cannot put assets
+    let unauth_code = try {
+        store.put_asset(CircleAssetPut {
+            circle_id: "circle-1"
+            caller: "octIntruder"
+            asset_key: "index.html"
+            asset_value: "pwn"
+        })?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert unauth_code == "unauthorized"
+
+    // Reserved runtime storage prefix rejected
+    let reserved_code = try {
+        store.put_asset(CircleAssetPut {
+            circle_id: "circle-1"
+            caller: "octOwner1"
+            asset_key: "outbox:123"
+            asset_value: "bad"
+        })?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert reserved_code == "circle_runtime_reserved_storage_key"
+}
+
+test "circle sealed slot verification with plaintext digest and salted pbkdf2 digest" {
+    let store = CircleStore.new()
+    store.deploy_circle("circle-sealed", "octOwner", "prog_hash")?
+
+    let payload = std.bytes.of_str("top-secret-slot-data")
+    let plain_digest = sealed_plaintext_digest(payload.view_of())
+
+    // Valid plaintext digest succeeds
+    store.put_sealed_slot(
+        CircleSealedSlotPut {
+            circle_id: "circle-sealed"
+            caller: "octOwner"
+            slot_key: "slot-plain"
+            expected_digest: plain_digest.clone()
+            passphrase: ""
+        },
+        payload.view_of(),
+    )?
+    assert store.get_sealed_slot("circle-sealed", "slot-plain") == .Some(plain_digest)
+
+    // Valid salted PBKDF2 sealed_digest succeeds
+    let salted = sealed_digest("circle-sealed", "slot-salted", "hunter2", payload.view_of())
+    store.put_sealed_slot(
+        CircleSealedSlotPut {
+            circle_id: "circle-sealed"
+            caller: "octOwner"
+            slot_key: "slot-salted"
+            expected_digest: salted.clone()
+            passphrase: "hunter2"
+        },
+        payload.view_of(),
+    )?
+    assert store.get_sealed_slot("circle-sealed", "slot-salted") == .Some(salted)
+
+    // Wrong digest is rejected
+    let bad_digest = "0000000000000000000000000000000000000000000000000000000000000000"
+    let bad_code = try {
+        store.put_sealed_slot(
+            CircleSealedSlotPut {
+                circle_id: "circle-sealed"
+                caller: "octOwner"
+                slot_key: "slot-bad"
+                expected_digest: bad_digest
+                passphrase: "hunter2"
+            },
+            payload.view_of(),
+        )?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert bad_code == "invalid_sealed_digest"
+    assert store.get_sealed_slot("circle-sealed", "slot-bad") == .None
+}
+
+test "circle key grant, extend, expiry, revoke, and erase lifecycle" {
+    let store = CircleStore.new()
+    store.deploy_circle("circle-keys", "octOwner", "prog_hash")?
+
+    // Grant key expiring at epoch 20 (current epoch 10)
+    store.grant_key("circle-keys", "octOwner", "octAlice", 20, 10)?
+    assert store.has_valid_key("circle-keys", "octAlice", 10)
+    assert store.has_valid_key("circle-keys", "octAlice", 19)
+    assert !store.has_valid_key("circle-keys", "octAlice", 20)
+    assert !store.has_valid_key("circle-keys", "octBob", 10)
+
+    // Grant with expiry <= current_epoch fails
+    let past_code = try {
+        store.grant_key("circle-keys", "octOwner", "octBob", 10, 10)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert past_code == "invalid_key_expiry"
+
+    // Extend key to epoch 35
+    store.extend_key("circle-keys", "octOwner", "octAlice", 35, 15)?
+    assert store.has_valid_key("circle-keys", "octAlice", 25)
+    assert !store.has_valid_key("circle-keys", "octAlice", 35)
+
+    // Shortening an existing key grant fails
+    let shorten_code = try {
+        store.extend_key("circle-keys", "octOwner", "octAlice", 30, 15)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert shorten_code == "invalid_key_expiry"
+
+    // Revoke key invalidates it immediately and blocks extend
+    store.revoke_key("circle-keys", "octOwner", "octAlice")?
+    assert !store.has_valid_key("circle-keys", "octAlice", 0)
+    assert !store.has_valid_key("circle-keys", "octAlice", 15)
+
+    let ext_revoked = try {
+        store.extend_key("circle-keys", "octOwner", "octAlice", 50, 15)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert ext_revoked == "key_revoked"
+
+    // Erase removes the key grant completely
+    store.erase_key("circle-keys", "octOwner", "octAlice")?
+    let erase_again = try {
+        store.erase_key("circle-keys", "octOwner", "octAlice")?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert erase_again == "key_grant_not_found"
+}
+
+test "outbox, relay claim, claim replacement, and ingress commit transitions" {
+    let store = CircleStore.new()
+    store.deploy_circle("circle-tx", "octOwner", "prog_hash")?
+
+    // Open outbox intent expiring at epoch 100
+    store.open_outbox(CircleOutboxOpen {
+        intent_id: "intent-1"
+        circle_id: "circle-tx"
+        caller: "octOwner"
+        destination: "dest-chain"
+        payload_hash: "payload_h1"
+        current_epoch: 10
+        expiry_epoch: 100
+    })?
+    assert store.get_outbox_status("intent-1") == .Some(.Open)
+
+    // Cannot commit ingress before claiming relay
+    let no_claim = try {
+        store.commit_ingress("intent-1", "octRelayer1", "ing_h1", 12)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert no_claim == "circle_relay_claim_required"
+
+    // Claim window exceeding intent expiry is rejected
+    let bad_window = try {
+        store.claim_relay("intent-1", "octRelayer1", 12, 120)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert bad_window == "circle_relay_claim_window_invalid"
+
+    // Valid claim by relayer1 until epoch 30
+    store.claim_relay("intent-1", "octRelayer1", 12, 30)?
+    assert store.get_outbox_status("intent-1") == .Some(.Claimed)
+
+    // Second relayer cannot hijack active claim at epoch 20
+    let active_claim = try {
+        store.claim_relay("intent-1", "octRelayer2", 20, 50)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert active_claim == "circle_relay_claim_active"
+
+    // Wrong relayer cannot commit ingress
+    let mismatch = try {
+        store.commit_ingress("intent-1", "octRelayer2", "ing_h1", 20)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert mismatch == "circle_relay_claim_mismatch"
+
+    // Commit after claim expiry (epoch 30) fails
+    let expired_claim = try {
+        store.commit_ingress("intent-1", "octRelayer1", "ing_h1", 30)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert expired_claim == "circle_relay_claim_inactive"
+
+    // Once prior claim expired (epoch 30), relayer2 can replace claim until epoch 60
+    store.claim_relay("intent-1", "octRelayer2", 30, 60)?
+    assert store.get_outbox_status("intent-1") == .Some(.Claimed)
+
+    // Relayer2 commits ingress at epoch 40
+    store.commit_ingress("intent-1", "octRelayer2", "ing_h2", 40)?
+    assert store.get_outbox_status("intent-1") == .Some(.Committed)
+
+    // Committed intent rejects re-commit, re-claim, and cancel
+    let recommit = try {
+        store.commit_ingress("intent-1", "octRelayer2", "ing_h3", 41)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert recommit == "circle_outbox_already_committed"
+
+    let reclaim = try {
+        store.claim_relay("intent-1", "octRelayer1", 41, 70)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert reclaim == "circle_outbox_already_committed"
+
+    let cancel_committed = try {
+        store.cancel_relay("intent-1", "octOwner")?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert cancel_committed == "circle_outbox_already_committed"
+}
+
+test "outbox cancel and expiry rejections" {
+    let store = CircleStore.new()
+    store.deploy_circle("circle-cancel", "octOwner", "prog_hash")?
+
+    // Cancel from Claimed state by relayer
+    store.open_outbox(CircleOutboxOpen {
+        intent_id: "intent-2"
+        circle_id: "circle-cancel"
+        caller: "octOwner"
+        destination: "dest"
+        payload_hash: "ph2"
+        current_epoch: 10
+        expiry_epoch: 50
+    })?
+    store.claim_relay("intent-2", "octRelayer1", 11, 30)?
+
+    // Unauthorized caller cannot cancel
+    let unauth_cancel = try {
+        store.cancel_relay("intent-2", "octStranger")?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert unauth_cancel == "unauthorized"
+
+    store.cancel_relay("intent-2", "octRelayer1")?
+    assert store.get_outbox_status("intent-2") == .Some(.Cancelled)
+
+    // Cancelled intent rejects claim, commit, and double-cancel
+    let claim_cancelled = try {
+        store.claim_relay("intent-2", "octRelayer2", 12, 30)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert claim_cancelled == "circle_outbox_cancelled"
+
+    let commit_cancelled = try {
+        store.commit_ingress("intent-2", "octRelayer1", "ing", 12)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert commit_cancelled == "circle_outbox_cancelled"
+
+    let cancel_again = try {
+        store.cancel_relay("intent-2", "octOwner")?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert cancel_again == "circle_outbox_cancelled"
+
+    // Expired intent rejects claim
+    store.open_outbox(CircleOutboxOpen {
+        intent_id: "intent-3"
+        circle_id: "circle-cancel"
+        caller: "octOwner"
+        destination: "dest"
+        payload_hash: "ph3"
+        current_epoch: 10
+        expiry_epoch: 20
+    })?
+    let expired_code = try {
+        store.claim_relay("intent-3", "octRelayer1", 20, 25)?
+        "ok"
+    } catch { CircleError { code, .. } => code }
+    assert expired_code == "circle_outbox_expired"
+}

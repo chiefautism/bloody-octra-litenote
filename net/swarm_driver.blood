@@ -1,0 +1,287 @@
+// Multi-peer P2P swarm orchestration: PeerGuard scoring/banning, TX_GOSSIP fanout, and GET_PEERS discovery merge.
+// Ported from lite_node/net/p2p_peer_guard.ml and lite_node/net/p2p_swarm.ml.
+
+@derive(Copy)
+pub struct PeerGuardConfig {
+    pub bad_window_s: u64
+    pub max_bad: u64
+    pub ban_s: u64
+    pub conn_window_s: u64
+    pub max_conn: u64
+}
+
+pub fn PeerGuardConfig.default() -> PeerGuardConfig {
+    PeerGuardConfig {
+        bad_window_s: 60
+        max_bad: 3
+        ban_s: 120
+        conn_window_s: 10
+        max_conn: 64
+    }
+}
+
+pub struct PeerGuardEntry {
+    pub score: i64
+    pub bad_start: u64
+    pub bad_count: u64
+    pub total_strikes: u64
+    pub conn_start: u64
+    pub conn_count: u64
+    pub ban_until: u64
+    pub last_seen: u64
+    pub last_reason: str
+    pub invalid_frame_count: u64
+    pub bad_signature_count: u64
+    pub stale_root_count: u64
+}
+
+pub enum GuardVerdict {
+    Accept
+    Drop { reason: str }
+}
+
+@derive(Copy)
+pub enum BadResult {
+    Noted { strikes: u64 }
+    Banned { until: u64 }
+}
+
+pub struct PeerGuard {
+    pub cfg: PeerGuardConfig
+    pub entries: Map<str, PeerGuardEntry>
+}
+
+priv fn make_guard_entry(now: u64) -> PeerGuardEntry {
+    PeerGuardEntry {
+        score: 0
+        bad_start: now
+        bad_count: 0
+        total_strikes: 0
+        conn_start: now
+        conn_count: 0
+        ban_until: 0
+        last_seen: now
+        last_reason: ""
+        invalid_frame_count: 0
+        bad_signature_count: 0
+        stale_root_count: 0
+    }
+}
+
+priv fn classify_reason(mut e: PeerGuardEntry, reason: str) {
+    if reason.contains("invalid_frame")
+        || reason.contains("malformed")
+        || reason.contains("decode")
+        || reason.contains("exception")
+    {
+        e.invalid_frame_count += 1
+    }
+    if reason.contains("bad_signature") || reason.contains("signature") {
+        e.bad_signature_count += 1
+    }
+    if reason.contains("stale_root")
+        || reason.contains("wrong_height")
+        || reason.contains("stale")
+    {
+        e.stale_root_count += 1
+    }
+}
+
+pub fn host_of_addr(addr: str) -> str {
+    let n = addr.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if addr.byte(i) == ':' {
+            return addr[0..i].clone()
+        }
+    }
+    addr.clone()
+}
+
+pub fn PeerGuard.new() -> PeerGuard {
+    PeerGuard {
+        cfg: PeerGuardConfig.default()
+        entries: Map.new()
+    }
+}
+
+pub fn PeerGuard.with_config(cfg: PeerGuardConfig) -> PeerGuard {
+    PeerGuard {
+        cfg
+        entries: Map.new()
+    }
+}
+
+pub fn PeerGuard.is_banned(g: PeerGuard, key: str, now: u64) -> bool {
+    match g.entries.get_view(key) {
+        .Some(e) => e.ban_until > now
+        .None => false
+    }
+}
+
+pub fn PeerGuard.score(g: PeerGuard, key: str) -> i64 {
+    match g.entries.get_view(key) {
+        .Some(e) => e.score
+        .None => 0
+    }
+}
+
+pub fn PeerGuard.strikes(g: PeerGuard, key: str) -> u64 {
+    match g.entries.get_view(key) {
+        .Some(e) => e.bad_count
+        .None => 0
+    }
+}
+
+pub fn PeerGuard.ban_until(g: PeerGuard, key: str) -> u64 {
+    match g.entries.get_view(key) {
+        .Some(e) => e.ban_until
+        .None => 0
+    }
+}
+
+pub fn PeerGuard.report_good(mut g: PeerGuard, key: str, now: u64, delta: i64) {
+    let e = match g.entries.remove(key) {
+        .Some(prev) => prev
+        .None => make_guard_entry(now)
+    }
+    e.last_seen = now
+    e.score += delta
+    g.entries.insert(key.clone(), move e)
+}
+
+pub fn PeerGuard.report_bad(mut g: PeerGuard, key: str, now: u64, reason: str) -> BadResult {
+    let e = match g.entries.remove(key) {
+        .Some(prev) => prev
+        .None => make_guard_entry(now)
+    }
+    e.last_seen = now
+    if now >= e.bad_start + g.cfg.bad_window_s {
+        e.bad_start = now
+        e.bad_count = 0
+    }
+    e.bad_count += 1
+    e.total_strikes += 1
+    e.score -= 10
+    e.last_reason = reason.clone()
+    classify_reason(mut e, reason)
+
+    let res = if e.bad_count >= g.cfg.max_bad {
+        let until = now + g.cfg.ban_s
+        e.ban_until = until
+        BadResult.Banned { until }
+    } else {
+        BadResult.Noted { strikes: e.bad_count }
+    }
+    g.entries.insert(key.clone(), move e)
+    res
+}
+
+pub fn PeerGuard.admit_conn(mut g: PeerGuard, key: str, now: u64, known: bool) -> GuardVerdict {
+    let e = match g.entries.remove(key) {
+        .Some(prev) => prev
+        .None => make_guard_entry(now)
+    }
+    e.last_seen = now
+    if e.ban_until > now && !known {
+        g.entries.insert(key.clone(), move e)
+        return GuardVerdict.Drop { reason: "banned" }
+    }
+    if now >= e.conn_start + g.cfg.conn_window_s {
+        e.conn_start = now
+        e.conn_count = 0
+    }
+    let next = e.conn_count + 1
+    e.conn_count = next
+    if next > g.cfg.max_conn {
+        if !known {
+            e.last_reason = "connection_budget"
+            e.ban_until = now + g.cfg.ban_s
+            e.score -= 10
+        }
+        g.entries.insert(key.clone(), move e)
+        return GuardVerdict.Drop { reason: "connection_budget" }
+    }
+    g.entries.insert(key.clone(), move e)
+    GuardVerdict.Accept
+}
+
+pub fn PeerGuard.prune(mut g: PeerGuard, now: u64, ttl: u64) -> u64 {
+    let stale: Vec<str> = []
+    let keys = g.entries.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if g.entries.get_view(k) is .Some(e) {
+            if e.ban_until <= now && now > e.last_seen + ttl {
+                stale.push(k.clone())
+            }
+        }
+    }
+    let removed: u64 = 0
+    for i in 0..stale.len() {
+        if g.entries.remove(stale[i]).is_some() {
+            removed += 1
+        }
+    }
+    removed
+}
+
+pub fn gossip_tx_to_peers(
+    peers: Vec<std.sys.SocketAddr>,
+    tx_json: str,
+    mut seen: TxSeen,
+) -> u64 needs { std.sys.Net } {
+    let tx_hash = hash_hex("octra:tx_gossip:v1", std.bytes.of_str(tx_json).view_of())
+    if !seen.mark_if_new(tx_hash) {
+        return 0
+    }
+    let accepted: u64 = 0
+    for i in 0..peers.len() {
+        let ok = try {
+            let fd = std.sys.Net.connect(peers[i], .None)?
+            defer { std.sys.Net.close_quiet(move fd) }
+            send_frame_tcp(fd, Frame {
+                msg_type: MSG_TX_GOSSIP
+                payload: std.bytes.of_str(tx_json)
+            })?
+            true
+        } catch {
+            FrameError { .. } => false
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            accepted += 1
+        }
+    }
+    accepted
+}
+
+pub fn discover_and_merge_peers(
+    seeds: Vec<std.sys.SocketAddr>,
+    mut reg: PeerRegistry,
+) -> u64 needs { std.sys.Net } {
+    let added: u64 = 0
+    for i in 0..seeds.len() {
+        let discovered = try {
+            dial_get_peers(seeds[i])?
+        } catch {
+            FrameError { .. } => []
+            OceError { .. } => []
+            std.sys.IoError { .. } => []
+        }
+        for j in 0..discovered.len() {
+            let ep = discovered[j].trim()
+            if !ep.is_empty() && !reg.peers.contains(ep) {
+                reg.upsert(PeerRecord {
+                    endpoint: ep.clone()
+                    address: ""
+                    last_seen_epoch: 0
+                    score: 0
+                })
+                added += 1
+            }
+        }
+    }
+    added
+}
