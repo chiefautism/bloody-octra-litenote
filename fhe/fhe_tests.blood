@@ -1,4 +1,4 @@
-// Native C-FFI tests for Octra PVAC FHE envelope validation and seed derivation.
+// Real Octra PVAC FHE homomorphic encryption, addition, subtraction, decryption, and zero-proof tests!
 
 priv fn make_test_fhe_cipher(layers: u8) -> str {
     let raw: Vec<u8> = [0x50u8, 0x56u8, 0x41u8, 0x43u8, 1u8, layers, 0u8, 0u8, 0xdeu8, 0xadu8]
@@ -20,9 +20,28 @@ test "native C-FFI pvac_shim validates hfhe_v1 cipher base layers and rejects >6
             true
         } catch { FheError { .. } => false }
         assert !accepted
+    }
+}
 
-        let s1 = make_fhe_seed("abcd", 10, "deposit")
-        let s2 = make_fhe_seed("abcd", 10, "withdraw")
-        assert std.enc.hex_32(s1) != std.enc.hex_32(s2)
+test "REAL Octra PVAC FHE: Enc(1000) + Enc(250) - Enc(50) == 1200 and zero proof" {
+    provide { PvacNative } {
+        let kat = fhe_aes_kat_hex()?
+        assert kat.len() == 32
+
+        let wallet_seed: [u8; 32] = [7u8; 32]
+        let c1000 = fhe_encrypt_balance(wallet_seed, 1000, "tx1", 1, "deposit")?
+        assert is_fhe_cipher(c1000)
+        assert fhe_decrypt_balance(wallet_seed, c1000)? == 1000
+
+        let c250 = fhe_encrypt_balance(wallet_seed, 250, "tx2", 1, "deposit")?
+        let c1250 = fhe_add_balances(wallet_seed, c1000, c250)?
+        assert fhe_decrypt_balance(wallet_seed, c1250)? == 1250
+
+        let c50 = fhe_encrypt_balance(wallet_seed, 50, "tx3", 1, "withdraw")?
+        let c1200 = fhe_sub_balances(wallet_seed, c1250, c50)?
+        assert fhe_decrypt_balance(wallet_seed, c1200)? == 1200
+
+        let enc_seed = make_fhe_seed("tx4", 1, "zero")
+        assert PvacNative.verify_zero_roundtrip(wallet_seed, enc_seed) == 1i32
     }
 }

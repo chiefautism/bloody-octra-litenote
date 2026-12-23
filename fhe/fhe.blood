@@ -1,13 +1,20 @@
-// Native C-FFI bindings for Octra PVAC FHE balance envelopes (hfhe_v1|...).
+// Native C++17 FFI bindings to the REAL Octra PVAC FHE engine (hfhe_v1|...).
 // Mirrors FheBalance in octra-labs/lite_node/lib/core/crypto.ml.
 
 pub const FHE_PREFIX: str = "hfhe_v1|"
 pub const PRIVATE_INPUT_BASE_LIMIT: i32 = 6i32
 pub const REFRESH_SOURCE_BASE_LIMIT: i32 = 8i32
+pub const FHE_CIPHER_BUF_CAP: u64 = 262144
 
 extern service PvacNative {
     fn cipher_base_layers(data: [u8]) -> i32 = "octra_pvac_cipher_base_layers"
     fn check_recoverable(data: [u8], max_layers: i32) -> i32 = "octra_pvac_check_recoverable"
+    fn aes_kat(mut out: [u8]) -> i32 = "octra_pvac_aes_kat"
+    fn encrypt_u64(seed: [u8], value: u64, enc_seed: [u8], mut out: [u8]) -> i64 = "octra_pvac_encrypt_u64"
+    fn decrypt_u64(seed: [u8], ct: [u8]) -> i64 = "octra_pvac_decrypt_u64"
+    fn add_ciphers(seed: [u8], a: [u8], b: [u8], mut out: [u8]) -> i64 = "octra_pvac_add_ciphers"
+    fn sub_ciphers(seed: [u8], a: [u8], b: [u8], mut out: [u8]) -> i64 = "octra_pvac_sub_ciphers"
+    fn verify_zero_roundtrip(seed: [u8], enc_seed: [u8]) -> i32 = "octra_pvac_verify_zero_roundtrip"
 }
 
 pub struct FheError {
@@ -31,6 +38,88 @@ pub fn decode_fhe_raw(cipher_str: str) -> Vec<u8> fails { FheError } {
     std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
         std.Malformed { .. } => fail FheError { msg: "invalid base64 in hfhe_v1| ciphertext" }
     }
+}
+
+pub fn encode_fhe_cipher(raw: [u8]) -> str {
+    let b64 = std.enc.base64_str(raw, .Standard)
+    "hfhe_v1|$b64"
+}
+
+pub fn fhe_aes_kat_hex() -> str needs { PvacNative } fails { FheError } {
+    let buf: [u8; 16] = [0u8; 16]
+    let n = PvacNative.aes_kat(mut buf)
+    if n != 16i32 {
+        fail FheError { msg: "pvac_aes_kat failed" }
+    }
+    std.enc.hex_str(buf)
+}
+
+pub fn fhe_encrypt_balance(
+    wallet_seed: [u8; 32],
+    amount: u64,
+    tx_hash: str,
+    epoch_id: u64,
+    purpose: str,
+) -> str needs { PvacNative } fails { FheError } {
+    let enc_seed = make_fhe_seed(tx_hash, epoch_id, purpose)
+    let buf: Vec<u8> = Vec.with_capacity(FHE_CIPHER_BUF_CAP)
+    for _ in 0..FHE_CIPHER_BUF_CAP {
+        buf.push(0u8)
+    }
+    let n = PvacNative.encrypt_u64(wallet_seed, amount, enc_seed, mut buf.items.slice_mut(0, FHE_CIPHER_BUF_CAP))
+    if n <= 0i64 {
+        fail FheError { msg: "pvac_encrypt_u64 failed" }
+    }
+    let len = n.to_u64()
+    encode_fhe_cipher(buf.slice(0, len).view_of())
+}
+
+pub fn fhe_decrypt_balance(wallet_seed: [u8; 32], cipher_str: str) -> u64 needs { PvacNative } fails { FheError } {
+    if cipher_str == "0" || cipher_str.len() == 0 {
+        return 0
+    }
+    let raw = decode_fhe_raw(cipher_str)?
+    let v = PvacNative.decrypt_u64(wallet_seed, raw.view_of())
+    if v < 0i64 {
+        fail FheError { msg: "pvac_decrypt_u64 failed" }
+    }
+    v.to_u64()
+}
+
+pub fn fhe_add_balances(
+    wallet_seed: [u8; 32],
+    a_cipher: str,
+    b_cipher: str,
+) -> str needs { PvacNative } fails { FheError } {
+    let ra = decode_fhe_raw(a_cipher)?
+    let rb = decode_fhe_raw(b_cipher)?
+    let buf: Vec<u8> = Vec.with_capacity(FHE_CIPHER_BUF_CAP)
+    for _ in 0..FHE_CIPHER_BUF_CAP {
+        buf.push(0u8)
+    }
+    let n = PvacNative.add_ciphers(wallet_seed, ra.view_of(), rb.view_of(), mut buf.items.slice_mut(0, FHE_CIPHER_BUF_CAP))
+    if n <= 0i64 {
+        fail FheError { msg: "pvac_ct_add failed" }
+    }
+    encode_fhe_cipher(buf.slice(0, n.to_u64()).view_of())
+}
+
+pub fn fhe_sub_balances(
+    wallet_seed: [u8; 32],
+    a_cipher: str,
+    b_cipher: str,
+) -> str needs { PvacNative } fails { FheError } {
+    let ra = decode_fhe_raw(a_cipher)?
+    let rb = decode_fhe_raw(b_cipher)?
+    let buf: Vec<u8> = Vec.with_capacity(FHE_CIPHER_BUF_CAP)
+    for _ in 0..FHE_CIPHER_BUF_CAP {
+        buf.push(0u8)
+    }
+    let n = PvacNative.sub_ciphers(wallet_seed, ra.view_of(), rb.view_of(), mut buf.items.slice_mut(0, FHE_CIPHER_BUF_CAP))
+    if n <= 0i64 {
+        fail FheError { msg: "pvac_ct_sub failed" }
+    }
+    encode_fhe_cipher(buf.slice(0, n.to_u64()).view_of())
 }
 
 pub fn fhe_base_layers(cipher_str: str) -> i32 needs { PvacNative } fails { FheError } {

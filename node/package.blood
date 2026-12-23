@@ -6,5 +6,6 @@ Package {
         Dep { name: "octra_net" }
         Dep { name: "octra_consensus" }
         Dep { name: "octra_storage" }
+        Dep { name: "octra_fhe", allow_ffi: true }
     ]
 }

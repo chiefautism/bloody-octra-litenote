@@ -6,7 +6,15 @@ Package {
     ffi: Ffi {
         symbols: ["octra_pvac_*"]
         common: Link {
-            c_sources: ["pvac_shim.c"]
+            c_sources: ["vendor/pvac/pvac_c_api.cpp", "pvac_bridge.cpp"]
+            include_dirs: ["vendor/pvac/include"]
+            c_flags: ["-std=c++17", "-O2"]
+        }
+        macos: Link {
+            libs: ["c++"]
+        }
+        linux: Link {
+            libs: ["stdc++"]
         }
     }
 }
