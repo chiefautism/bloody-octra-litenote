@@ -1,0 +1,28 @@
+// Native C-FFI tests for Octra PVAC FHE envelope validation and seed derivation.
+
+priv fn make_test_fhe_cipher(layers: u8) -> str {
+    let raw: Vec<u8> = [0x50u8, 0x56u8, 0x41u8, 0x43u8, 1u8, layers, 0u8, 0u8, 0xdeu8, 0xadu8]
+    let b64 = std.enc.base64_str(raw.view_of(), .Standard)
+    "hfhe_v1|$b64"
+}
+
+test "native C-FFI pvac_shim validates hfhe_v1 cipher base layers and rejects >6" {
+    provide { PvacNative } {
+        let ok_ct = make_test_fhe_cipher(4u8)
+        assert is_fhe_cipher(ok_ct)
+        assert fhe_base_layers(ok_ct)? == 4i32
+        check_private_input(ok_ct)?
+
+        let too_deep = make_test_fhe_cipher(7u8)
+        assert fhe_base_layers(too_deep)? == 7i32
+        let accepted = try {
+            check_private_input(too_deep)?
+            true
+        } catch { FheError { .. } => false }
+        assert !accepted
+
+        let s1 = make_fhe_seed("abcd", 10, "deposit")
+        let s2 = make_fhe_seed("abcd", 10, "withdraw")
+        assert std.enc.hex_32(s1) != std.enc.hex_32(s2)
+    }
+}

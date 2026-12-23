@@ -1,0 +1,12 @@
+Package {
+    name: "octra_fhe"
+    deps: [
+        Dep { name: "octra_core" }
+    ]
+    ffi: Ffi {
+        symbols: ["octra_pvac_*"]
+        common: Link {
+            c_sources: ["pvac_shim.c"]
+        }
+    }
+}

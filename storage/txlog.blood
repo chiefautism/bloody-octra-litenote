@@ -1,0 +1,85 @@
+// Binary OCE1 append-only epoch log for fast catchup range queries and chain history.
+
+pub struct EpochLogEntry {
+    pub epoch_id: u64
+    pub state_root: [u8; 32]
+    pub tx_count: u64
+    pub txid_hi: u64
+}
+
+pub fn encode_epoch_log_entry(e: EpochLogEntry) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_u64(e.epoch_id)
+    w.put_hash32(e.state_root)
+    w.put_u64(e.tx_count)
+    w.put_u64(e.txid_hi)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_epoch_log_entry(raw: [u8]) -> EpochLogEntry fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let epoch_id = r.get_u64()?
+    let state_root = r.get_hash32()?
+    let tx_count = r.get_u64()?
+    let txid_hi = r.get_u64()?
+    EpochLogEntry { epoch_id, state_root, tx_count, txid_hi }
+}
+
+pub fn encode_epoch_log(entries: Vec<EpochLogEntry>) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_u32(entries.len().to_u32())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        w.put_u64(e.epoch_id)
+        w.put_hash32(e.state_root)
+        w.put_u64(e.tx_count)
+        w.put_u64(e.txid_hi)
+    }
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_epoch_log(raw: [u8]) -> Vec<EpochLogEntry> fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let count = r.get_u32()?.to_u64()
+    if count > 1000000 {
+        fail OceError { msg: "epoch log too large" }
+    }
+    let out: Vec<EpochLogEntry> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let epoch_id = r.get_u64()?
+        let state_root = r.get_hash32()?
+        let tx_count = r.get_u64()?
+        let txid_hi = r.get_u64()?
+        out.push(EpochLogEntry { epoch_id, state_root, tx_count, txid_hi })
+    }
+    out
+}
+
+pub fn epoch_log_write(path: str, entries: Vec<EpochLogEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = encode_epoch_log(entries)
+    std.sys.Fs.write(path, raw)?
+}
+
+pub fn epoch_log_read(path: str) -> Vec<EpochLogEntry> needs { std.sys.Fs } fails { std.sys.IoError, OceError } {
+    if !std.sys.Fs.exists(path)? {
+        return []
+    }
+    let raw = std.sys.Fs.read(path)?
+    decode_epoch_log(raw.view_of())?
+}
+
+pub fn epoch_log_slice(entries: Vec<EpochLogEntry>, from_epoch: u64, to_epoch: u64) -> Vec<EpochLogEntry> {
+    let out: Vec<EpochLogEntry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.epoch_id >= from_epoch && e.epoch_id <= to_epoch {
+            out.push(EpochLogEntry {
+                epoch_id: e.epoch_id
+                state_root: e.state_root
+                tx_count: e.tx_count
+                txid_hi: e.txid_hi
+            })
+        }
+    }
+    out
+}

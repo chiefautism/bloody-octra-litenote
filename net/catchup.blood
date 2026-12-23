@@ -1,0 +1,107 @@
+// P2P catchup range sync protocol (QUERY_CATCHUP_RANGE_V2 0x3a / CATCHUP_RANGE_RESPONSE_V2 0x3b)
+// and lightweight HTTP/1.1 client for state-sync manifest & chunk downloads.
+
+pub struct CatchupQuery {
+    pub chain_id: str
+    pub from_epoch: u64
+    pub to_epoch: u64
+}
+
+pub struct CatchupItem {
+    pub epoch_id: u64
+    pub state_root: [u8; 32]
+    pub tx_count: u64
+    pub txid_hi: u64
+}
+
+pub struct CatchupResponse {
+    pub chain_id: str
+    pub head_epoch: u64
+    pub items: Vec<CatchupItem>
+}
+
+pub fn encode_catchup_query(q: CatchupQuery) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(q.chain_id)
+    w.put_u64(q.from_epoch)
+    w.put_u64(q.to_epoch)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_catchup_query(raw: [u8]) -> CatchupQuery fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = r.get_str()?
+    let from_epoch = r.get_u64()?
+    let to_epoch = r.get_u64()?
+    CatchupQuery { chain_id, from_epoch, to_epoch }
+}
+
+pub fn encode_catchup_response(resp: CatchupResponse) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(resp.chain_id)
+    w.put_u64(resp.head_epoch)
+    w.put_u32(resp.items.len().to_u32())
+    for i in 0..resp.items.len() {
+        let it = resp.items[i]
+        w.put_u64(it.epoch_id)
+        w.put_hash32(it.state_root)
+        w.put_u64(it.tx_count)
+        w.put_u64(it.txid_hi)
+    }
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn decode_catchup_response(raw: [u8]) -> CatchupResponse fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = r.get_str()?
+    let head_epoch = r.get_u64()?
+    let count = r.get_u32()?.to_u64()
+    if count > 10000 {
+        fail OceError { msg: "catchup response too large" }
+    }
+    let items: Vec<CatchupItem> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let epoch_id = r.get_u64()?
+        let state_root = r.get_hash32()?
+        let tx_count = r.get_u64()?
+        let txid_hi = r.get_u64()?
+        items.push(CatchupItem { epoch_id, state_root, tx_count, txid_hi })
+    }
+    CatchupResponse { chain_id, head_epoch, items }
+}
+
+pub fn dial_catchup_range(
+    addr: std.sys.SocketAddr,
+    q: CatchupQuery,
+) -> CatchupResponse needs { std.sys.Net } fails { FrameError, OceError, std.sys.IoError } {
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    send_frame_tcp(fd, Frame { msg_type: MSG_QUERY_CATCHUP_RANGE_V2, payload: encode_catchup_query(q) })?
+    let resp = recv_frame_tcp(fd)?
+    if resp.msg_type != MSG_CATCHUP_RANGE_RESPONSE_V2 {
+        fail FrameError { msg: "expected MSG_CATCHUP_RANGE_RESPONSE_V2" }
+    }
+    decode_catchup_response(resp.payload.view_of())?
+}
+
+pub fn http_get_body(
+    addr: std.sys.SocketAddr,
+    host: str,
+    path: str,
+) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let req = "GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n"
+    let req_bytes = std.bytes.of_str(req)
+    std.sys.Net.send(fd, req_bytes.view_of())?
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        if got == 0 {
+            break
+        }
+    }
+    let full = buf.to_str()?
+    let sep = full.find("\r\n\r\n") catch { NotFound { .. } => return full }
+    full[sep + 4..full.len()].clone()
+}

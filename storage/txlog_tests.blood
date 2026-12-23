@@ -1,0 +1,17 @@
+// Tests for binary OCE1 epoch log persistence and range slicing under MemFs.
+
+test "binary OCE1 epochlog write, read, and range slice under MemFs" {
+    provide { std.sys.MemFs } {
+        let entries: Vec<EpochLogEntry> = [
+            EpochLogEntry { epoch_id: 1, state_root: hash("r", std.bytes.of_str("1").view_of()), tx_count: 3, txid_hi: 3 },
+            EpochLogEntry { epoch_id: 2, state_root: hash("r", std.bytes.of_str("2").view_of()), tx_count: 5, txid_hi: 8 },
+            EpochLogEntry { epoch_id: 3, state_root: hash("r", std.bytes.of_str("3").view_of()), tx_count: 2, txid_hi: 10 },
+        ]
+        epoch_log_write("epochlog.bin", entries)?
+        let loaded = epoch_log_read("epochlog.bin")?
+        assert loaded.len() == 3
+        let range = epoch_log_slice(loaded, 2, 3)
+        assert range.len() == 2
+        assert range[0].epoch_id == 2 && range[1].txid_hi == 10
+    }
+}

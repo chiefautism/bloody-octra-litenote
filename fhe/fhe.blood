@@ -1,0 +1,57 @@
+// Native C-FFI bindings for Octra PVAC FHE balance envelopes (hfhe_v1|...).
+// Mirrors FheBalance in octra-labs/lite_node/lib/core/crypto.ml.
+
+pub const FHE_PREFIX: str = "hfhe_v1|"
+pub const PRIVATE_INPUT_BASE_LIMIT: i32 = 6i32
+pub const REFRESH_SOURCE_BASE_LIMIT: i32 = 8i32
+
+extern service PvacNative {
+    fn cipher_base_layers(data: [u8]) -> i32 = "octra_pvac_cipher_base_layers"
+    fn check_recoverable(data: [u8], max_layers: i32) -> i32 = "octra_pvac_check_recoverable"
+}
+
+pub struct FheError {
+    pub msg: str
+}
+
+pub fn is_fhe_cipher(s: str) -> bool {
+    s.len() > FHE_PREFIX.len() && s.starts_with(FHE_PREFIX)
+}
+
+pub fn make_fhe_seed(tx_hash: str, epoch_id: u64, purpose: str) -> [u8; 32] {
+    let raw = "OCTRA_FHE_SEED_V1|$tx_hash|$epoch_id|$purpose"
+    std.crypto.sha256(std.bytes.of_str(raw).view_of())
+}
+
+pub fn decode_fhe_raw(cipher_str: str) -> Vec<u8> fails { FheError } {
+    if !is_fhe_cipher(cipher_str) {
+        fail FheError { msg: "not an hfhe_v1| ciphertext" }
+    }
+    let b64 = cipher_str[FHE_PREFIX.len()..cipher_str.len()].clone()
+    std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+        std.Malformed { .. } => fail FheError { msg: "invalid base64 in hfhe_v1| ciphertext" }
+    }
+}
+
+pub fn fhe_base_layers(cipher_str: str) -> i32 needs { PvacNative } fails { FheError } {
+    if cipher_str == "0" || cipher_str.len() == 0 {
+        return 0i32
+    }
+    let raw = decode_fhe_raw(cipher_str)?
+    let layers = PvacNative.cipher_base_layers(raw.view_of())
+    if layers < 0i32 {
+        fail FheError { msg: "invalid PVAC ciphertext envelope" }
+    }
+    layers
+}
+
+pub fn check_private_input(cipher_str: str) needs { PvacNative } fails { FheError } {
+    if cipher_str == "0" || cipher_str.len() == 0 {
+        return
+    }
+    let raw = decode_fhe_raw(cipher_str)?
+    let ok = PvacNative.check_recoverable(raw.view_of(), PRIVATE_INPUT_BASE_LIMIT)
+    if ok != 1i32 {
+        fail FheError { msg: "encrypted balance exceeds recoverable base layer limit (6)" }
+    }
+}

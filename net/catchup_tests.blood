@@ -1,0 +1,48 @@
+// Live loopback TCP tests for P2P catchup range sync and HTTP/1.1 state-sync client.
+
+test "live tcp catchup range sync V2 over loopback" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        let srv_ok = false
+        let got_count: u64 = 0
+        scope {
+            let srv = fork {
+                try {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer { std.sys.Net.close_quiet(move conn) }
+                    let req = recv_frame_tcp(conn)?
+                    if req.msg_type == MSG_QUERY_CATCHUP_RANGE_V2 {
+                        let q = decode_catchup_query(req.payload.view_of())?
+                        let items: Vec<CatchupItem> = [
+                            CatchupItem { epoch_id: q.from_epoch, state_root: hash("e", std.bytes.of_str("1").view_of()), tx_count: 2, txid_hi: 2 },
+                            CatchupItem { epoch_id: q.to_epoch, state_root: hash("e", std.bytes.of_str("2").view_of()), tx_count: 4, txid_hi: 6 },
+                        ]
+                        let pl = encode_catchup_response(CatchupResponse { chain_id: q.chain_id.clone(), head_epoch: q.to_epoch, items: move items })
+                        send_frame_tcp(conn, Frame { msg_type: MSG_CATCHUP_RANGE_RESPONSE_V2, payload: move pl })?
+                        true
+                    } else {
+                        false
+                    }
+                } catch {
+                    FrameError { .. } => false
+                    OceError { .. } => false
+                    std.sys.IoError { .. } => false
+                }
+            }
+            got_count = try {
+                let r = dial_catchup_range(std.sys.SocketAddr.localhost(port), CatchupQuery { chain_id: "octra-test", from_epoch: 10, to_epoch: 11 })?
+                r.items.len()
+            } catch {
+                FrameError { .. } => 0
+                OceError { .. } => 0
+                std.sys.IoError { .. } => 0
+            }
+            srv_ok = std.tasks.Task.join_ok(move srv)
+        }
+        assert srv_ok && got_count == 2
+    }
+}

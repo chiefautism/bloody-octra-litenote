@@ -20,15 +20,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang lld
 
       - name: Install Blood
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          curl -fsSLO --retry 5 --retry-delay 3 --retry-all-errors https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Blood version
         run: blood --version
 
-      - name: Run Blood test suite (golden vectors, BFT property tests, live TCP cluster)
+      - name: Run Blood test suite
         run: blood test
 
       - name: Run Blood check & lint

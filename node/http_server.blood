@@ -196,6 +196,26 @@ pub fn serve_p2p_swarm_forever(
                 }
                 let ack_body = if accepted { "{\"accepted\":true}" } else { "{\"accepted\":false}" }
                 send_frame_tcp(conn, Frame { msg_type: MSG_PONG, payload: std.bytes.of_str(ack_body) })?
+            } else if req.msg_type == MSG_QUERY_CATCHUP_RANGE_V2 {
+                let q = decode_catchup_query(req.payload.view_of())?
+                let (head_ep, items) = node_mu.with { node =>
+                    let list: Vec<CatchupItem> = []
+                    for i in 0..node.ledger.epochs.len() {
+                        let ep = node.ledger.epochs[i]
+                        if ep.epoch_id >= q.from_epoch && ep.epoch_id <= q.to_epoch {
+                            let r_bytes = hash32_from_hex(ep.state_root) catch { std.Malformed { .. } => nil_hash() }
+                            list.push(CatchupItem {
+                                epoch_id: ep.epoch_id
+                                state_root: r_bytes
+                                tx_count: ep.tx_count
+                                txid_hi: ep.txid_hi
+                            })
+                        }
+                    }
+                    (node.ledger.head_epoch, list)
+                }
+                let pl = encode_catchup_response(CatchupResponse { chain_id: q.chain_id.clone(), head_epoch: head_ep, items: move items })
+                send_frame_tcp(conn, Frame { msg_type: MSG_CATCHUP_RANGE_RESPONSE_V2, payload: move pl })?
             }
             true
         } catch {
