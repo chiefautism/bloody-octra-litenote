@@ -1,0 +1,353 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{enumitem}
+
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+
+\definecolor{octraDark}{HTML}{141824}
+\definecolor{octraAccent}{HTML}{2B59C3}
+\definecolor{octraMuted}{HTML}{5C667A}
+\definecolor{codeBg}{HTML}{F6F8FA}
+\definecolor{codeBorder}{HTML}{D8DEE9}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=octraAccent,
+  urlcolor=octraAccent,
+  citecolor=octraAccent,
+  pdftitle={Octra Network Architecture: Protocol, Cryptography, Consensus, and Runtime},
+  pdfauthor={bloody-octra-litenote Technical Reference}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small\textcolor{octraMuted}{Octra Network Architecture}}
+\rhead{\small\textcolor{octraMuted}{Technical Reference}}
+\cfoot{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\titleformat{\section}{\large\bfseries\color{octraDark}}{\thesection}{0.8em}{}[\titlerule]
+\titleformat{\subsection}{\normalsize\bfseries\color{octraAccent}}{\thesubsection}{0.6em}{}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codeBg},
+  frame=single,
+  rulecolor=\color{codeBorder},
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=8pt,
+  belowskip=8pt
+}
+
+\newtheorem{invariant}{Invariant}
+
+\begin{document}
+
+\begin{titlepage}
+\centering
+\vspace*{1.8cm}
+{\scshape\Large Technical Architecture Specification\par}
+\vspace{0.8cm}
+{\Huge\bfseries\color{octraDark} How Octra Works\par}
+\vspace{0.4cm}
+{\Large\color{octraAccent} Protocol, Cryptography, BFT Consensus, FHE Privacy, and Runtime\par}
+\vspace{1.2cm}
+\rule{\textwidth}{0.6pt}
+\vspace{0.6cm}
+
+\begin{minipage}{0.88\textwidth}
+\small
+\textbf{Abstract.}
+This document provides a ground-up technical dissection of the Octra Network Lite Node (\texttt{octra-labs/lite\_node}), derived directly from its reference OCaml, C++17, Rust, and Coq implementation, alongside a comparative analysis with the clean-room Blood implementation (\texttt{bloody-octra-litenote}). We cover Octra's identity and Base58 addressing scheme, canonical transaction signing and hashing, the \texttt{OCE1} binary wire codec, authenticated three-way P2P handshakes, stake-weighted BFT consensus with quorum certificates and equivocation slashing, homomorphic FHE balances (\texttt{PVAC} / \texttt{hfhe\_v1|}), Circle sealed digests, the Circle/WASM execution runtime, and content-addressed state persistence with WAL recovery and state synchronization.
+\end{minipage}
+
+\vspace{0.6cm}
+\rule{\textwidth}{0.6pt}
+\vfill
+
+\begin{tabular}{@{}ll@{}}
+\textbf{Reference Codebase:} & \url{https://github.com/octra-labs/lite_node} \\
+ & (2,282 files, OCaml / C++17 / Rust / Coq) \\
+\textbf{Blood Implementation:} & \url{https://github.com/chiefautism/bloody-octra-litenote} \\
+\textbf{Devnet Chain ID:} & \texttt{octra-devnet-9871-cluster} (\texttt{devnet\_full\_v1}) \\
+\textbf{Date:} & December 2026 \\
+\end{tabular}
+\vspace{1cm}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+\section{System Overview}
+
+Octra is a privacy-capable Layer-1 blockchain combining deterministic BFT finality, homomorphic encrypted balances (\textbf{PVAC} / \texttt{hfhe\_v1|}), isolated contract execution environments (\textbf{Circles} and WebAssembly programs), and authenticated binary P2P networking.
+
+Unlike lightweight SPV clients, the reference \texttt{octra-labs/lite\_node} repository is a full-stack node (~30~MB across 2,282 files): an OCaml~4.14 node runtime (\texttt{lib/}, \texttt{node\_runtime/}, \texttt{net/}, \texttt{bin/}), a C++17 Fully Homomorphic Encryption engine (\texttt{pvac/}, \texttt{pvac\_ffi/}), pairing cryptography (\texttt{mcl/}), Rust/C++ zero-knowledge proof bindings (\texttt{zk\_ffi/}), a patched \texttt{irmin-pack} Merkle state store, a JavaScript/WASM Circle host (\texttt{circle\_runtime/}), 99 Coq formal verification files (\texttt{formal/}), and 120 Python validator operations scripts (\texttt{controls/}).
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=0.65cm and 0.8cm,
+  box/.style={rectangle, draw=octraDark, rounded corners=3pt, fill=codeBg, minimum width=3.1cm, minimum height=0.85cm, align=center, font=\footnotesize\bfseries},
+  sub/.style={rectangle, draw=octraAccent, rounded corners=2pt, fill=white, minimum width=2.7cm, minimum height=0.7cm, align=center, font=\scriptsize},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, color=octraDark}
+]
+  \node[box] (rpc) {HTTP JSON RPC\\(\texttt{:8080})};
+  \node[box, right=1.4cm of rpc] (p2p) {P2P / Consensus\\(\texttt{:9000} / \texttt{:19000})};
+  \node[box, right=1.4cm of p2p] (sync) {State Sync Client\\(Manifest + Chunks)};
+
+  \node[box, below=0.9cm of rpc] (pool) {Priority Mempool\\(Express $\to$ Low)};
+  \node[box, below=0.9cm of p2p] (bft) {BFT Consensus Engine\\(Propose/Vote/QC/Evidence)};
+  \node[box, below=0.9cm of sync] (rules) {Rule Graph \&\\Quorum Policy};
+
+  \node[box, below=0.9cm of pool] (exec) {Epoch Executor\\(45 \texttt{OpType}s)};
+  \node[box, below=0.9cm of bft] (vm) {Circle Runtime\\\& WASM VM};
+  \node[box, below=0.9cm of rules] (fhe) {PVAC FHE + MCL\\+ ZK FFI};
+
+  \node[box, below=0.9cm of vm, minimum width=10.6cm] (store) {Storage Layer: Irmin-Pack Merkle Tree + WAL + Binary \texttt{txlog}/\texttt{epochlog}};
+
+  \draw[arr] (rpc) -- (pool);
+  \draw[arr] (p2p) -- (bft);
+  \draw[arr] (p2p) -- (pool);
+  \draw[arr] (sync) -- (rules);
+  \draw[arr] (pool) -- (exec);
+  \draw[arr] (bft) -- (exec);
+  \draw[arr] (rules) -- (bft);
+  \draw[arr] (exec) -- (vm);
+  \draw[arr] (vm) -- (fhe);
+  \draw[arr] (exec) -- (store.north -| exec);
+  \draw[arr] (vm) -- (store.north);
+  \draw[arr] (fhe) -- (store.north -| fhe);
+\end{tikzpicture}
+\caption{High-level architecture of an Octra node.}
+\end{figure}
+
+\section{Identity, Addressing, and Domain-Separated Hashing}
+
+\subsection{Domain Separation}
+Every protocol hash in Octra uses explicit domain separation via a NUL-byte delimiter (\texttt{net/hash\_domain.ml}):
+\[
+  H_{\text{tag}}(m) = \text{SHA-256}\big(\text{tag} \;\|\; \texttt{0x00} \;\|\; m\big)
+\]
+where $\text{tag}$ is an ASCII versioned domain string (e.g., \texttt{"octra:vote:v2"}, \texttt{"octra:epoch\_proposal\_id:v4"}, \texttt{"octra:p2p\_hello:v1"}) and $m$ is typically an \texttt{OCE1}-encoded payload. The nil hash is $0^{32}$.
+
+\subsection{Ed25519 Keys and Base58 Addresses}
+Accounts and validators use Ed25519 keypairs. Given a 32-byte raw public key $pk \in \{0,1\}^{256}$ (encoded on the wire as standard Base64), its Octra address (\texttt{lib/core/crypto.ml}) is:
+\[
+  \text{addr}(pk) = \texttt{"oct"} \;\|\; \text{LeftPad}_{44}\!\Big(\text{Base58}\big(\text{SHA-256}(pk)\big),\; \texttt{'1'}\Big)
+\]
+Every valid address has exact length $47$ bytes, starts with \texttt{"oct"}, and contains 44 characters from the Bitcoin Base58 alphabet (\texttt{123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz}). A node's P2P identity is separately derived as:
+\[
+  \text{node\_id}(pk) = \text{Hex}\big(H_{\texttt{"octra:node\_id:v1"}}(pk)\big) \in \{0\text{--}9, a\text{--}f\}^{64}
+\]
+
+\section{Transactions, Canonical Hashing, and Fee Schedule}
+
+\subsection{Transaction Structure and 45 Operation Types}
+An Octra transaction contains \texttt{from}, \texttt{to\_}, decimal \texttt{amount}, integer \texttt{nonce}, fee budget \texttt{ou} (Operating Units), floating-point \texttt{timestamp}, Base64 Ed25519 \texttt{signature}, \texttt{op\_type}, and optional \texttt{public\_key}, \texttt{message}, and \texttt{encrypted\_data}.
+
+Octra defines \textbf{45 distinct \texttt{OpType}s} grouped into six functional families:
+
+\begin{table}[h]
+\centering
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{Category} & \textbf{Representative \texttt{OpType}s} & \textbf{Min OU Cost} \\
+\midrule
+Standard \& Burn & \texttt{standard}, \texttt{op01\_burn} & $1{,}000$ \\
+Private / FHE & \texttt{encrypt}, \texttt{decrypt}, \texttt{claim}, \texttt{key\_switch} & $3{,}000$ \\
+Stealth / Recrypt & \texttt{private}, \texttt{stealth}, \texttt{recrypt} & $5{,}000$ \\
+Programs \& VM & \texttt{deploy}, \texttt{program\_deploy}, \texttt{call}, \texttt{program\_exec}, \texttt{multi\_exec} & $1{,}000$--$200{,}000+$ \\
+Circles (20 ops) & \texttt{deploy\_circle}, \texttt{circle\_call}, \texttt{circle\_asset\_put}, \texttt{circle\_key\_*}, \texttt{circle\_relay\_*} & $1{,}000$--$640{,}000$ \\
+Validators \& Compute & \texttt{validator\_bond/exit/withdraw/ready/evidence}, \texttt{compute\_fund/settle} & $1{,}000$--$10{,}000$ \\
+\bottomrule
+\end{tabularx}
+\caption{Octra transaction operation families and minimum OU fee schedule.}
+\end{table}
+
+\subsection{Canonical Signing and Transaction Hash}
+Leading zeros in decimal strings (\texttt{"0007"} $\to$ \texttt{"7"}) are stripped before serialization. JSON string escaping follows Yojson rules: control bytes $< \texttt{0x20}$ and DEL (\texttt{0x7f}) are escaped as \texttt{\textbackslash u00XX}, while non-ASCII UTF-8 bytes are emitted verbatim.
+
+The Ed25519 signature covers the compact JSON object:
+\begin{lstlisting}
+{"from":...,"to_":...,"amount":...,"nonce":N,"ou":...,"timestamp":T,"op_type":...
+ [,"encrypted_data":...][,"message":...]}
+\end{lstlisting}
+The 64-hex transaction hash $\text{tx\_hash}(tx)$ is the SHA-256 of the extended JSON object that appends \texttt{"signature"}, \texttt{"op\_type"}, and explicit \texttt{null}-preserving \texttt{"public\_key"}, \texttt{"message"}, and \texttt{"encrypted\_data"} fields.
+
+\subsection{Envelope Normalization and Priority Mempool}
+Before admission (\texttt{lib/core/tx\_envelope.ml}), a transaction must satisfy:
+\begin{enumerate}[nosep]
+  \item \texttt{public\_key} decodes to 32 bytes and $\text{addr}(pk) = \texttt{from}$;
+  \item \texttt{signature} decodes to 64 bytes with canonical Ed25519 scalar $S < \ell = 2^{252} + 27742317777372353535851937790883648493$ (preventing signature malleability);
+  \item Unique $(\texttt{from}, \texttt{nonce})$ per block/mempool batch.
+\end{enumerate}
+The mempool classifies transactions into four tiers relative to $\text{min\_ou} = \text{ou\_cost}(tx)$: \textbf{Low} ($\le 1\times$), \textbf{Normal} ($\le 2\times$), \textbf{High} ($\le 5\times$), and \textbf{Express} ($> 5\times$), breaking ties by fee rate $\text{ou} / \text{min\_ou}$.
+
+\section{Binary Wire Codec (\texttt{OCE1}) and P2P Networking}
+
+\subsection{Wire Framing and \texttt{OCE1}}
+All TCP P2P messages (\texttt{net/p2p\_frame.ml}) use length-prefixed framing with strict per-type payload caps (global maximum $10\text{ MB}$):
+\[
+  \underbrace{\texttt{frame\_len}\;(\text{4B BE})}_{1 + |\text{payload}|} \;\|\; \underbrace{\texttt{msg\_type}\;(\text{1B})}_{\texttt{0x01}\text{--}\texttt{0x41}} \;\|\; \texttt{payload}
+\]
+Inside payloads, \texttt{OCE1} (\texttt{net/oce1.ml}) encodes unsigned big-endian integers (\texttt{u8/u16/u32/u64}), length-prefixed byte strings (\texttt{u32} + bytes), fixed 32-byte hashes (\texttt{hash32}), fixed 64-byte signatures (\texttt{sig64}), tagged options (\texttt{0x00} / \texttt{0x01 || v}), and length-prefixed lists.
+
+\begin{table}[h]
+\centering
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}ll l X@{}}
+\toprule
+\textbf{Code} & \textbf{Message} & \textbf{Max Payload} & \textbf{Role} \\
+\midrule
+\texttt{0x01/02/05} & \texttt{HELLO}, \texttt{HELLO\_ACK}, \texttt{FINISH} & $64\text{ KiB}$ & Mutual Ed25519 3-way handshake \\
+\texttt{0x03/04} & \texttt{PING}, \texttt{PONG} & $4\text{ KiB}$ & Liveness keepalive \\
+\texttt{0x10/11/12} & \texttt{GET\_PEERS}, \texttt{PEERS}, \texttt{PROFILE} & $4\text{--}512\text{ KiB}$ & Peer discovery \& profile sync \\
+\texttt{0x20/21} & \texttt{TX\_GOSSIP}, \texttt{PROOFCERT} & $\sim 1\text{ MiB}$ & Transaction \& proof-cert gossip \\
+\texttt{0x30--33} & \texttt{CONS\_PROPOSE/VOTE/FIN/TO} & $16\text{ KiB}\text{--}1\text{ MiB}$ & BFT consensus messages \\
+\texttt{0x34--3b} & \texttt{EPOCH\_ROOT}, \texttt{BUNDLE}, \texttt{CATCHUP} & $16\text{ KiB}\text{--}8\text{ MiB}$ & Light queries \& epoch catchup \\
+\texttt{0x3c--41} & \texttt{ATTEST}, \texttt{EVIDENCE}, \texttt{ROUND\_SYNC} & $16\text{--}384\text{ KiB}$ & Evidence, round recovery, compute \\
+\bottomrule
+\end{tabularx}
+\caption{Selected Octra P2P frame types and payload limits.}
+\end{table}
+
+\subsection{Authenticated 3-Way P2P Handshake}
+Connections on P2P/consensus ports complete a mutually authenticated Ed25519 challenge-response handshake (\texttt{net/p2p\_handshake.ml}, \texttt{proto\_version = 3}):
+\begin{enumerate}[nosep]
+  \item \textbf{Initiator $\to$ Responder (\texttt{HELLO}):} sends \texttt{chain\_id}, \texttt{proto\_version}, \texttt{node\_id}, \texttt{node\_addr}, \texttt{pubkey}, \texttt{consensus\_config\_hash}, \texttt{listen\_port}, \texttt{best\_epoch}, \texttt{best\_root}, random 32B \texttt{nonce}, and signature over $H_{\texttt{"octra:p2p\_hello:v1"}}(\dots)$.
+  \item \textbf{Responder $\to$ Initiator (\texttt{HELLO\_ACK}):} validates \texttt{chain\_id}, \texttt{consensus\_config\_hash}, \texttt{node\_id}, signature, and optional validator \texttt{allowed\_pubkeys} whitelist; responds with its own \texttt{hello}, the initiator's \texttt{challenge\_nonce}, and signature over $H_{\texttt{"octra:p2p\_hello\_ack:v1"}}(\dots)$.
+  \item \textbf{Initiator $\to$ Responder (\texttt{HELLO\_FINISH}):} binds both \texttt{node\_id}s and both nonces with a signature over $H_{\texttt{"octra:p2p\_hello\_finish:v1"}}(\dots)$, preventing replay and reflection attacks.
+\end{enumerate}
+
+\section{BFT Consensus, Quorum Policy, and Slashing}
+
+\subsection{Epoch Headers and Proposal Identity}
+Each epoch header (protocol v4, \texttt{lib/consensus/c\_hash.ml}) commits to:
+\[
+  \text{proposal\_id}(h) = H_{\texttt{"octra:epoch\_proposal\_id:v4"}}\big(
+    v, \text{chain\_id}, e, r_{\text{prev}}, h_{\text{txs}}, h_{\text{rcpt}}, r_{\text{prop}}, h_{\text{parent}}, \text{creator}, \text{txid\_hi}, \text{ts}
+  \big)
+\]
+where $h_{\text{parent}}$ is the hash of the canonicalized parent \texttt{CommitCertificate} (precommits sorted lexicographically by validator address).
+
+\subsection{Round State Machine and Quorum Rules}
+Consensus progresses through \textbf{Propose $\to$ Prevote $\to$ Precommit $\to$ Committed} with exponential round timeouts (\texttt{timeout\_base\_ms = 5000}, \texttt{timeout\_round\_ms = 2000}).
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=1.5cm,
+  st/.style={rectangle, draw=octraDark, rounded corners=4pt, fill=codeBg, minimum width=2.2cm, minimum height=0.8cm, align=center, font=\footnotesize\bfseries},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, color=octraAccent}
+]
+  \node[st] (p) {Propose};
+  \node[st, right=of p] (pv) {Prevote};
+  \node[st, right=of pv] (pc) {Precommit};
+  \node[st, right=of pc, fill=octraAccent!15] (cm) {Committed\\(QC)};
+
+  \draw[arr] (p) -- node[above, font=\scriptsize] {Valid Proposal} (pv);
+  \draw[arr] (pv) -- node[above, font=\scriptsize] {$>\frac{2}{3}$ Prevotes} (pc);
+  \draw[arr] (pc) -- node[above, font=\scriptsize] {$>\frac{2}{3}$ Precommits} (cm);
+  \draw[arr, dashed, color=octraMuted] (pv.south) to[bend left=28] node[below, font=\scriptsize] {Timeout ($r \leftarrow r+1$)} (p.south);
+  \draw[arr, dashed, color=octraMuted] (pc.south) to[bend left=35] node[below, font=\scriptsize] {Timeout ($r \leftarrow r+1$)} (p.south);
+\end{tikzpicture}
+\caption{Octra BFT round transitions.}
+\end{figure}
+
+Quorum eligibility evolves by chain activation height (\texttt{lib/consensus/c\_quorum\_policy.ml}): \textbf{Prior} $\to$ \textbf{Capped} (validator count $> \frac{2}{3}N$) $\to$ \textbf{Stake} (stake-weighted).
+
+\begin{invariant}[BFT Quorum Intersection Safety]
+Let $V$ be the active validator set with total stake $S = \sum_{v \in V} s_v$. If two subsets $A, B \subseteq V$ both satisfy the strict supermajority condition $\sum_{v \in A} s_v > \frac{2}{3} S$ and $\sum_{v \in B} s_v > \frac{2}{3} S$, then their intersection satisfies:
+\[
+  \sum_{v \in A \cap B} s_v > \frac{1}{3} S
+\]
+Thus, under the standard BFT assumption that Byzantine stake is strictly less than $\frac{1}{3} S$, at least one honest validator lies in $A \cap B$ and will refuse to sign conflicting proposals at the same $(\text{epoch}, \text{round})$.
+\end{invariant}
+
+\subsection{Commit Certificates and Equivocation Evidence}
+A \texttt{CommitCertificate} (\texttt{lib/consensus/c\_qc.ml}) is valid if and only if: (1) \texttt{chain\_id}, \texttt{epoch\_id}, and \texttt{proto\_version} match; (2) \texttt{creator\_addr} is an authorized author; (3) \texttt{proposal\_id} is non-nil and equals $\text{proposal\_id}(\text{header})$; (4) all precommit validators are unique and reach quorum; and (5) every precommit carries a valid Ed25519 signature over $H_{\texttt{"octra:vote:v2"}}(\dots)$.
+
+If a validator signs two distinct proposals $p_A \neq p_B$ at the same $(\text{chain\_id}, \text{epoch\_id}, \text{round}, \text{vote\_type})$, any peer can submit \texttt{EquivocationEvidence} (\texttt{c\_evidence.ml}) to slash the validator's bond and permanently ban re-bonding.
+
+\section{Privacy Layer: PVAC FHE and Circle Sealed Digests}
+
+\subsection{Homomorphic Encrypted Balances (\texttt{PVAC} / \texttt{hfhe\_v1|})}
+Octra supports encrypted account balances prefixed with \texttt{"hfhe\_v1|"} followed by a Base64-encoded PVAC ciphertext (\texttt{lib/core/crypto.ml}). Deterministic encryption seeds are derived per transaction as:
+\[
+  \text{seed} = \text{SHA-256}\big(\texttt{"OCTRA\_FHE\_SEED\_V1|"} \;\|\; \text{tx\_hash} \;\|\; \texttt{"|"} \;\|\; \text{epoch\_id} \;\|\; \texttt{"|"} \;\|\; \text{purpose}\big)
+\]
+Deposits and withdrawals apply homomorphic ciphertext addition (\texttt{ct\_add}) and subtraction (\texttt{ct\_sub}). To bound noise growth and ensure recoverability, Octra enforces base-layer caps:
+\begin{itemize}[nosep]
+  \item \texttt{private\_input\_base\_limit = 6}: inputs exceeding 6 base layers require a compact refresh (\texttt{recrypt});
+  \item \texttt{refresh\_source\_base\_limit = 8}: maximum source layers accepted for refresh.
+\end{itemize}
+
+\subsection{Circle Sealed Digests}
+Isolated Circle storage slots use authenticated digests (\texttt{lib/core/circle\_sealed.ml}) verified against golden vectors in \texttt{test/vectors/sealed\_digest.json}. Given $(\text{circle\_id}, \text{key\_id}, \text{passphrase}, \text{plaintext})$:
+\[
+  \text{salt} = \texttt{"[\textbackslash"octra:circle:sealed\_digest\textbackslash","} \;\|\; \text{JsonStr}(\text{circle\_id}) \;\|\; \texttt{","} \;\|\; \text{JsonStr}(\text{key\_id}) \;\|\; \texttt{"]"}
+\]
+\[
+  K = \text{PBKDF2-HMAC-SHA256}(\text{passphrase},\; \text{salt},\; 120{,}000,\; 32\text{B}), \qquad
+  \text{digest} = \text{HMAC-SHA256}(K,\; \text{plaintext})
+\]
+Verification accepts both keyed digests and legacy compatibility digests (\texttt{SHA-256(plaintext)}), as well as browser-compatibility escaping when \texttt{0x7f} (DEL) appears in identifiers.
+
+\section{Execution Runtime, Storage, and State Sync}
+
+\begin{itemize}[nosep]
+  \item \textbf{Circle Runtime \& WASM VM:} Programs are deployed deterministically (\texttt{ProgramDeploy}) and invoked via \texttt{ProgramExec}, \texttt{LegacyCall}, \texttt{MultiExec} (up to \texttt{OCTRA\_MULTI\_EXEC\_MAX\_CALLS = 8}), or \texttt{CircleCall}, with strict OU gas metering and isolated storage descriptors.
+  \item \textbf{Content-Addressed Storage \& WAL:} The reference node persists Merkleized state in a patched \texttt{irmin-pack} + \texttt{index} store alongside segmented binary \texttt{txlog}/\texttt{epochlog} files and a Write-Ahead Log (\texttt{WAL}) with \texttt{begin}/\texttt{commit} phases to guarantee atomic epoch recovery after crashes.
+  \item \textbf{State Sync:} New nodes bootstrap from signed \texttt{StateSyncManifest} documents exported by authorized \texttt{OCTRA\_STATE\_SYNC\_EXPORTERS}, verifying the checkpoint epoch/root and per-chunk SHA-256 digests before replaying recent epochs via \texttt{QUERY\_CATCHUP\_RANGE\_V2}.
+\end{itemize}
+
+\section{Reference OCaml Node vs. \texttt{bloody-octra-litenote}}
+
+To evaluate the Blood systems language (\texttt{0.0.20}) on a real blockchain workload, we built a clean-room implementation of Octra's core protocol in \texttt{bloody-octra-litenote} (7 workspace packages, 35 passing tests, 0 external Blood dependencies).
+
+\begin{table}[h]
+\centering
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l X X@{}}
+\toprule
+\textbf{Subsystem} & \textbf{\texttt{octra-labs/lite\_node} (OCaml/C++)} & \textbf{\texttt{bloody-octra-litenote} (Blood)} \\
+\midrule
+Codebase size & 2,282 files ($\sim 30\text{ MB}$) & 7 packages ($\sim 4.7\text{k}$ LOC) \\
+External deps & 15+ OPAM pkgs + GMP + SQLite + libev & 0 external Blood deps (pure \texttt{std} + C shim) \\
+Crypto & \texttt{mirage-crypto}, \texttt{pvac} C++, \texttt{mcl}, \texttt{zk\_ffi} & \texttt{std.crypto} (Ed25519/SHA256/HMAC) + C-FFI \texttt{pvac\_shim.c} \\
+Golden vectors & \texttt{tx\_hash}, \texttt{sealed\_digest}, \texttt{wallet\_opening} & Verified byte-for-byte (\texttt{tx\_hash}, \texttt{sealed\_digest}, devnet keys) \\
+Networking & \texttt{lwt.unix} + \texttt{cohttp} + full \texttt{p2p\_swarm} & \texttt{std.sys.Net} + \texttt{PoolTasks} + \texttt{Mutex} HTTP/P2P + \texttt{OCE1} \\
+Consensus & Full driver + timers + Coq proofs & BFT engine + QC + evidence + property-based safety tests \\
+Storage & Patched \texttt{irmin-pack} + \texttt{txlog} + WAL & Ledger + binary \texttt{epochlog} + Merkle proofs + WAL (\texttt{MemFs}) \\
+WASM Target & JS/WASM Circle host & \texttt{octra\_wasm} (\texttt{wasm32-unknown-unknown} \texttt{cdylib}) \\
+\bottomrule
+\end{tabularx}
+\caption{Comparison between the reference Octra node and the Blood implementation.}
+\end{table}
+
+\subsection{Key Language Takeaways from the Blood Rewrite}
+\begin{enumerate}[nosep]
+  \item \textbf{Linear types prevent FD and lock leaks statically:} \texttt{std.os.Fd} and \texttt{std.sync.Mutex} are linear types; Blood refused to compile any error path that failed to consume them via \texttt{defer}.
+  \item \textbf{Algebraic effects simplify testing:} WAL crash-recovery and snapshot restarts run deterministically in milliseconds under \texttt{provide \{ std.sys.MemFs \}} without touching disk.
+  \item \textbf{Built-in property testing:} BFT quorum-intersection safety and Byzantine minority resistance run natively via \texttt{std.Tape} with automatic counterexample shrinking.
+  \item \textbf{Production caveat:} Blood is pre-alpha (\texttt{0.0.20}) with unaudited cryptography; \texttt{bloody-octra-litenote} is intended for research, private testnets, and protocol exploration rather than mainnet validation.
+\end{enumerate}
+
+\end{document}
