@@ -378,3 +378,102 @@ test "polka and lock state transitions enforce Tendermint BFT safety" {
     assert st.lock_allows(3, pid_b, .None)
     assert !st.lock_allows(3, pid_a, .Some(0))
 }
+
+priv fn sign_mainnet_vote(pid: [u8; 32], addr: str, seed: [u8; 32]) -> Vote {
+    let unsigned = Vote {
+        chain_id: "octra-test"
+        epoch_id: 42
+        round: 0
+        vote_type: .Precommit
+        proposal_id: pid
+        validator: addr.clone()
+        signature: [0u8; 64]
+    }
+    let sig = std.crypto.ed25519_sign_bytes(seed, vote_sign_bytes_mainnet(unsigned))
+    Vote {
+        chain_id: unsigned.chain_id
+        epoch_id: unsigned.epoch_id
+        round: unsigned.round
+        vote_type: unsigned.vote_type
+        proposal_id: unsigned.proposal_id
+        validator: unsigned.validator
+        signature: sig
+    }
+}
+
+test "mainnet finality bundle decode and certificate verification" {
+    let (v1, s1) = drv_validator(41u8, 500)
+    let (v2, s2) = drv_validator(42u8, 500)
+    let (v3, s3) = drv_validator(43u8, 500)
+    let (v4, _s4) = drv_validator(44u8, 500)
+    let a1 = v1.address.clone()
+    let a2 = v2.address.clone()
+    let a3 = v3.address.clone()
+    let a4 = v4.address.clone()
+    let pk1 = v1.pubkey
+    let pk2 = v2.pubkey
+    let pk3 = v3.pubkey
+    let pk4 = v4.pubkey
+
+    let hdr = sample_header(PROTO_VERSION_CURRENT, a1, nil_hash())
+    let pid = proposal_id_mainnet(hdr)
+
+    let pc1 = sign_mainnet_vote(pid, a1, s1)
+    let pc2 = sign_mainnet_vote(pid, a2, s2)
+    let pc3 = sign_mainnet_vote(pid, a3, s3)
+
+    // Encode finalize payload (CommitCertificate + parent_commit=None tag)
+    let fin_w = OceWriter.new()
+    fin_w.put_str("octra-test")
+    fin_w.put_u64(42)
+    fin_w.put_u32(0)
+    encode_epoch_header_into(mut fin_w, hdr) catch { OceError { .. } => { assert false; return } }
+    fin_w.put_hash32(pid)
+    fin_w.put_u32(3)
+    encode_vote_into(mut fin_w, pc1)
+    encode_vote_into(mut fin_w, pc2)
+    encode_vote_into(mut fin_w, pc3)
+    fin_w.put_u8(0u8)
+    let fin_bytes = std.bytes.Bytes.into_vec(move fin_w.buf)
+
+    // Encode OCE1 weighted validator_set
+    let vs_w = OceWriter.new()
+    vs_w.put_bool(true)
+    vs_w.put_u32(4)
+    vs_w.put_str(a1)
+    vs_w.put_bytes(pk1)
+    vs_w.put_str("500")
+    vs_w.put_str(a2)
+    vs_w.put_bytes(pk2)
+    vs_w.put_str("500")
+    vs_w.put_str(a3)
+    vs_w.put_bytes(pk3)
+    vs_w.put_str("500")
+    vs_w.put_str(a4)
+    vs_w.put_bytes(pk4)
+    vs_w.put_str("500")
+    let vs_bytes = std.bytes.Bytes.into_vec(move vs_w.buf)
+
+    // Encode outer Sync_anchor finality envelope (0 steps + terminal finalize + validator_set)
+    let env_w = OceWriter.new()
+    env_w.put_u32(0)
+    env_w.put_bytes(fin_bytes.view_of())
+    env_w.put_bytes(vs_bytes.view_of())
+    let env_bytes = std.bytes.Bytes.into_vec(move env_w.buf)
+
+    let certs = decode_finality_path_certs(env_bytes.view_of()) catch { OceError { .. } => { assert false; return } }
+    assert certs.len() == 1
+    assert certs[0].epoch_id == 42
+    assert certs[0].precommits.len() == 3
+
+    let bundle = decode_finality_bundle(env_bytes.view_of()) catch { OceError { .. } => { assert false; return } }
+    assert bundle.steps.len() == 0
+    assert bundle.terminal_weighted
+    assert bundle.terminal_validators.validators.len() == 4
+    let policy = QuorumPolicy { count_epoch: 0, stake_epoch: .Some(0), round_epoch: .None }
+    assert validate_mainnet_certificate(policy, "octra-test", bundle.terminal_validators, bundle.terminal) == .Valid
+    let _ = v1
+    let _ = v2
+    let _ = v3
+    let _ = v4
+}

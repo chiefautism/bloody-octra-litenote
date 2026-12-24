@@ -334,6 +334,263 @@ pub fn decode_commit_certificate(payload: [u8]) -> CommitCertificate fails { Oce
     }
 }
 
+pub fn decode_finalize_cert(payload: [u8]) -> CommitCertificate fails { OceError } {
+    let r = OceReader.from_bytes(payload)
+    let chain_id = read_str_limited(mut r, MAX_CHAIN_ID_BYTES)?
+    let epoch_id = r.get_u64()?
+    let commit_round = read_round(mut r)?
+    let header = decode_epoch_header_from(mut r)?
+    let proposal_id = r.get_hash32()?
+    let count = r.get_u32()?.to_u64()
+    if count > MAX_VALIDATORS {
+        fail OceError { msg: "consensus codec: precommit count exceeds limit" }
+    }
+    let precommits: Vec<Vote> = Vec.with_capacity(count)
+    for _ in 0..count {
+        precommits.push(decode_vote_from(mut r)?)
+    }
+    if header.proto_version == PROTO_VERSION_CURRENT {
+        let has_parent = r.get_u8()?
+        if has_parent == 1u8 {
+            let _ = r.get_bytes_limited(20000000)?
+        } else if has_parent != 0u8 {
+            fail OceError { msg: "consensus codec: invalid parent_commit option tag" }
+        }
+    }
+    check_no_trailing(r)?
+    CommitCertificate {
+        chain_id
+        epoch_id
+        commit_round
+        proposal_id
+        header
+        precommits
+    }
+}
+
+pub struct FinalityBundle {
+    pub steps: Vec<CommitCertificate>
+    pub terminal: CommitCertificate
+    pub terminal_weighted: bool
+    pub terminal_validators: ValidatorSet
+}
+
+pub fn decode_validator_set_oce1(payload: [u8]) -> (bool, ValidatorSet) fails { OceError } {
+    let r = OceReader.from_bytes(payload)
+    let weighted = r.get_bool()?
+    let count = r.get_u32()?.to_u64()
+    if count == 0 || count > MAX_VALIDATORS {
+        fail OceError { msg: "consensus codec: validator count out of range" }
+    }
+    let validators: Vec<ValidatorInfo> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let addr = read_str_limited(mut r, MAX_ADDR_BYTES)?
+        let pk_vec = r.get_bytes_limited(32)?
+        if pk_vec.len() != 32 {
+            fail OceError { msg: "consensus codec: bad validator pubkey length" }
+        }
+        let pk: [u8; 32] = [0u8; 32]
+        for j in 0..32u64 {
+            pk[j] = pk_vec[j]
+        }
+        let wt_str = read_str_limited(mut r, 256)?
+        let stake = std.num.parse_u64(wt_str) catch {
+            std.Malformed { .. } => fail OceError { msg: "consensus codec: invalid validator weight" }
+            std.Overflow { .. } => fail OceError { msg: "consensus codec: validator weight overflow" }
+        }
+        validators.push(ValidatorInfo { address: addr, pubkey: pk, stake })
+    }
+    // Optional trailing "octra:relief_authors" section
+    if r.remaining() > 0 {
+        let tag = read_str_limited(mut r, 64)?
+        if tag != "octra:relief_authors" {
+            fail OceError { msg: "consensus codec: unexpected validator_set trailing tag" }
+        }
+        let _ = r.get_u64()?
+        let acount = r.get_u32()?.to_u64()
+        if acount > MAX_VALIDATORS {
+            fail OceError { msg: "consensus codec: relief author count out of range" }
+        }
+        for _ in 0..acount {
+            let _ = read_str_limited(mut r, MAX_ADDR_BYTES)?
+            let _ = r.get_bytes_limited(32)?
+            let _ = read_str_limited(mut r, 256)?
+        }
+    }
+    check_no_trailing(r)?
+    (weighted, ValidatorSet.new(move validators))
+}
+
+pub fn decode_finality_bundle(raw: [u8]) -> FinalityBundle fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let steps_count = r.get_u32()?.to_u64()
+    if steps_count > 256 {
+        fail OceError { msg: "consensus codec: finality steps exceed limit" }
+    }
+    let steps: Vec<CommitCertificate> = Vec.with_capacity(steps_count)
+    for _ in 0..steps_count {
+        let source_tag = r.get_u8()?
+        if source_tag == 3u8 {
+            let _ = r.get_bytes_limited(4000000)?
+        } else if source_tag != 1u8 && source_tag != 2u8 {
+            fail OceError { msg: "consensus codec: invalid finality transition source tag" }
+        }
+        let step_fin = r.get_bytes_limited(32000000)?
+        steps.push(decode_finalize_cert(step_fin.view_of())?)
+        let _ = r.get_bytes_limited(256)?
+        let _ = r.get_bytes_limited(256)?
+        let _ = r.get_bytes_limited(8000000)?
+        let _ = r.get_bytes_limited(8000000)?
+    }
+    let term_fin = r.get_bytes_limited(32000000)?
+    let terminal = decode_finalize_cert(term_fin.view_of())?
+    let vs_bytes = r.get_bytes_limited(4000000)?
+    let (terminal_weighted, terminal_validators) = decode_validator_set_oce1(vs_bytes.view_of())?
+    check_no_trailing(r)?
+    FinalityBundle {
+        steps
+        terminal
+        terminal_weighted
+        terminal_validators
+    }
+}
+
+pub fn decode_finality_path_certs(raw: [u8]) -> Vec<CommitCertificate> fails { OceError } {
+    let bundle = decode_finality_bundle(raw)?
+    let certs: Vec<CommitCertificate> = Vec.with_capacity(bundle.steps.len() + 1)
+    for i in 0..bundle.steps.len() {
+        let c = bundle.steps[i]
+        let pcs: Vec<Vote> = Vec.with_capacity(c.precommits.len())
+        for j in 0..c.precommits.len() {
+            let v = c.precommits[j]
+            pcs.push(Vote {
+                chain_id: v.chain_id.clone()
+                epoch_id: v.epoch_id
+                round: v.round
+                vote_type: v.vote_type
+                proposal_id: v.proposal_id
+                validator: v.validator.clone()
+                signature: v.signature
+            })
+        }
+        certs.push(CommitCertificate {
+            chain_id: c.chain_id.clone()
+            epoch_id: c.epoch_id
+            commit_round: c.commit_round
+            proposal_id: c.proposal_id
+            header: clone_header(c.header)
+            precommits: move pcs
+        })
+    }
+    certs.push(move bundle.terminal)
+    certs
+}
+
+// Mainnet branch domain-separated hashing (octra-labs/lite_node `mainnet` branch)
+pub fn proposal_id_mainnet(h: EpochHeader) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_u16(h.proto_version)
+    w.put_str(h.chain_id)
+    w.put_u64(h.epoch_id)
+    w.put_hash32(h.prev_state_root)
+    w.put_hash32(h.tx_list_hash)
+    w.put_hash32(h.receipt_root)
+    w.put_hash32(h.proposed_state_root)
+    if h.proto_version == PROTO_VERSION_CURRENT {
+        w.put_hash32(h.parent_commit_hash)
+    }
+    w.put_str(h.creator_addr)
+    w.put_u64(h.txid_hi)
+    w.put_u64(h.ts_bits)
+    let tag = if h.proto_version == PROTO_VERSION_CURRENT {
+        "octra:proposal_id:parent_header"
+    } else {
+        "octra:proposal_id:header"
+    }
+    hash(tag, w.as_bytes())
+}
+
+pub fn vote_sign_bytes_mainnet(v: Vote) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(v.chain_id)
+    w.put_u64(v.epoch_id)
+    w.put_u32(v.round)
+    w.put_u8(vote_type_to_u8(v.vote_type))
+    w.put_hash32(v.proposal_id)
+    hash("octra:consensus:vote", w.as_bytes())
+}
+
+pub fn verify_vote_sig_mainnet(vs: ValidatorSet, v: Vote) -> bool {
+    let info = match vs.find(v.validator) {
+        .Some(i) => i
+        .None => return false
+    }
+    let msg = vote_sign_bytes_mainnet(v)
+    match std.crypto.ed25519_verify_bytes(info.pubkey, msg, v.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn validate_mainnet_certificate(
+    policy: QuorumPolicy,
+    chain_id: str,
+    vs: ValidatorSet,
+    cert: CommitCertificate,
+) -> CertVerdict {
+    if cert.chain_id != chain_id {
+        return .Invalid("chain_id")
+    }
+    if cert.header.chain_id != cert.chain_id {
+        return .Invalid("header_chain_id")
+    }
+    if cert.header.epoch_id != cert.epoch_id {
+        return .Invalid("header_epoch")
+    }
+    if !supported_proto_version(cert.header.proto_version) {
+        return .Invalid("header_proto_version")
+    }
+    if !vs.is_validator(cert.header.creator_addr) {
+        return .Invalid("header_creator")
+    }
+    if is_nil(cert.proposal_id) {
+        return .Invalid("nil_proposal")
+    }
+    let expected_pid = proposal_id_mainnet(cert.header)
+    if !drv_hash32_eq(cert.proposal_id, expected_pid) {
+        return .Invalid("proposal_id")
+    }
+    let seen: Set<str> = Set.new()
+    let signers: Vec<str> = Vec.with_capacity(cert.precommits.len())
+    for i in 0..cert.precommits.len() {
+        let addr = cert.precommits[i].validator.clone()
+        if !seen.insert(addr.clone()) {
+            return .Invalid("duplicate_validator")
+        }
+        signers.push(move addr)
+    }
+    if !has_quorum(policy, cert.epoch_id, vs, signers) {
+        return .Invalid("quorum")
+    }
+    for i in 0..cert.precommits.len() {
+        let v = cert.precommits[i]
+        if v.chain_id != cert.chain_id
+            || v.epoch_id != cert.epoch_id
+            || v.round != cert.commit_round
+            || v.vote_type != .Precommit
+            || !drv_hash32_eq(v.proposal_id, cert.proposal_id) {
+            return .Invalid("vote_fields")
+        }
+        if !vs.is_validator(v.validator) {
+            return .Invalid("validator")
+        }
+        if !verify_vote_sig_mainnet(vs, v) {
+            return .Invalid("signature")
+        }
+    }
+    .Valid
+}
+
 pub fn encode_round_sync(sync: RoundSync) -> Vec<u8> fails { OceError } {
     if sync.step == .Committed {
         fail OceError { msg: "consensus codec: committed step invalid for round_sync" }

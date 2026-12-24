@@ -257,6 +257,83 @@ priv fn cmd_serve(
     0u8
 }
 
+priv fn cmd_verify_mainnet_finality(finality_path: str, env_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let cfg = load_network_env(env_path) catch {
+        std.sys.IoError { .. } => { write_line("{\"valid\":false,\"error\":\"cannot_read_env\"}"); return 1u8 }
+        std.Malformed { .. } => { write_line("{\"valid\":false,\"error\":\"invalid_utf8_env\"}"); return 1u8 }
+    }
+    let raw = std.sys.Fs.read(finality_path) catch {
+        std.sys.IoError { .. } => { write_line("{\"valid\":false,\"error\":\"cannot_read_finality\"}"); return 1u8 }
+    }
+    let bundle = decode_finality_bundle(raw.view_of()) catch {
+        OceError { .. } => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => { write_line("{\"valid\":false,\"error\":\"invalid_finality_encoding\"}"); return 1u8 }
+            }
+            let trimmed = txt.trim()
+            let dec = std.enc.base64_decode_vec(std.bytes.of_str(trimmed).view_of(), .Standard) catch {
+                std.Malformed { .. } => { write_line("{\"valid\":false,\"error\":\"invalid_finality_b64\"}"); return 1u8 }
+            }
+            decode_finality_bundle(dec.view_of()) catch {
+                OceError { msg } => { write_line("{\"valid\":false,\"error\":\"$msg\"}"); return 1u8 }
+            }
+        }
+    }
+
+    let seed_vals: Vec<ValidatorInfo> = Vec.with_capacity(cfg.validators.len())
+    for i in 0..cfg.validators.len() {
+        let entry = cfg.validators[i]
+        let pk_vec = std.enc.base64_decode_vec(std.bytes.of_str(entry.pubkey_b64).view_of(), .Standard) catch {
+            std.Malformed { .. } => { write_line("{\"valid\":false,\"error\":\"bad_validator_pubkey\"}"); return 1u8 }
+        }
+        if pk_vec.len() != 32 {
+            write_line("{\"valid\":false,\"error\":\"bad_validator_pubkey_len\"}")
+            return 1u8
+        }
+        let pk: [u8; 32] = [0u8; 32]
+        for j in 0..32u64 {
+            pk[j] = pk_vec[j]
+        }
+        seed_vals.push(ValidatorInfo {
+            address: entry.address.clone()
+            pubkey: pk
+            stake: 1
+        })
+    }
+    let seed_vs = ValidatorSet.new(move seed_vals)
+    let count_policy = QuorumPolicy { count_epoch: 0, stake_epoch: .None, round_epoch: .None }
+    let stake_policy = QuorumPolicy { count_epoch: 0, stake_epoch: .Some(0), round_epoch: .None }
+
+    // Validate anchor transition step(s) against the configured mainnet seed validators
+    let step_verified: u64 = 0
+    if bundle.steps.len() > 0 {
+        let v0 = validate_mainnet_certificate(count_policy, cfg.chain_id, seed_vs, bundle.steps[0])
+        match v0 {
+            .Valid => step_verified = 1
+            .Invalid(reason) => {
+                let spid = std.enc.hex_32(bundle.steps[0].proposal_id)
+                write_line("{\"valid\":false,\"stage\":\"step0\",\"epoch_id\":${bundle.steps[0].epoch_id},\"proposal_id\":\"$spid\",\"error\":\"$reason\"}")
+                return 1u8
+            }
+        }
+    }
+
+    // Validate terminal certificate against the active validator set (weighted stake or count)
+    let term_policy = if bundle.terminal_weighted { stake_policy } else { count_policy }
+    let term_verdict = validate_mainnet_certificate(term_policy, cfg.chain_id, bundle.terminal_validators, bundle.terminal)
+    let pid_hex = std.enc.hex_32(bundle.terminal.proposal_id)
+    match term_verdict {
+        .Valid => {
+            write_line("{\"valid\":true,\"chain_id\":\"${bundle.terminal.chain_id}\",\"epoch_id\":${bundle.terminal.epoch_id},\"commit_round\":${bundle.terminal.commit_round},\"proposal_id\":\"$pid_hex\",\"precommit_count\":${bundle.terminal.precommits.len()},\"step_certs_verified\":$step_verified,\"seed_validators\":${seed_vs.validators.len()},\"active_validators\":${bundle.terminal_validators.validators.len()}}")
+            0u8
+        }
+        .Invalid(reason) => {
+            write_line("{\"valid\":false,\"stage\":\"terminal\",\"chain_id\":\"${bundle.terminal.chain_id}\",\"epoch_id\":${bundle.terminal.epoch_id},\"proposal_id\":\"$pid_hex\",\"precommit_count\":${bundle.terminal.precommits.len()},\"error\":\"$reason\"}")
+            1u8
+        }
+    }
+}
+
 priv fn cmd_fhe_demo() -> u8 needs { std.sys.Stdio, PvacNative } {
     let seed: [u8; 32] = [7u8; 32]
     let kat = fhe_aes_kat_hex() catch {
@@ -310,6 +387,9 @@ pub fn main() -> u8 {
         }
         if cmd == "sync-verify" && args.len() >= 3 {
             return cmd_sync_verify(args[1], args[2])
+        }
+        if cmd == "verify-mainnet-finality" && args.len() >= 3 {
+            return cmd_verify_mainnet_finality(args[1], args[2])
         }
         if cmd == "serve" {
             let http_port: u16 = if args.len() >= 2 { (std.num.parse_u64(args[1]) ?? 8080).to_u16() } else { 8080u16 }
