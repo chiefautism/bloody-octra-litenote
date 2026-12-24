@@ -165,6 +165,36 @@ priv fn cmd_devnet_probe(endpoint: str, cfg_path: str, cfg_hash_override: Option
     0u8
 }
 
+priv fn cmd_mainnet_observe(
+    endpoint: str,
+    cfg_path: str,
+    cfg_hash_hex: str,
+    max_frames: u64,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let addr = std.sys.SocketAddr.parse(endpoint) catch {
+        std.Malformed { .. } => { write_line("error: invalid endpoint $endpoint"); return 1u8 }
+    }
+    let cfg = load_network_env(cfg_path) catch {
+        std.sys.IoError { .. } => { write_line("error: could not read $cfg_path"); return 1u8 }
+        std.Malformed { .. } => { write_line("error: invalid utf-8 in $cfg_path"); return 1u8 }
+    }
+    cfg.consensus_config_hash = cfg_hash_hex.clone()
+    let seed = std.crypto.ed25519_keygen() catch {
+        std.os.Errno { .. } => { write_line("error: keygen failed"); return 1u8 }
+    }
+    let nonce = std.crypto.ed25519_keygen() catch {
+        std.os.Errno { .. } => { write_line("error: nonce failed"); return 1u8 }
+    }
+    let count = observe_octra_mainnet_peer(addr, cfg, seed, nonce, max_frames) catch {
+        FrameError { msg } => { write_line("{\"event\":\"observe_ended\",\"error\":\"frame:$msg\"}"); return 1u8 }
+        OceError { msg } => { write_line("{\"event\":\"observe_ended\",\"error\":\"oce1:$msg\"}"); return 1u8 }
+        std.sys.IoError { .. } => { write_line("{\"event\":\"observe_ended\",\"error\":\"io\"}"); return 1u8 }
+        std.Malformed { .. } => { write_line("{\"event\":\"observe_ended\",\"error\":\"malformed_hash\"}"); return 1u8 }
+    }
+    write_line("{\"event\":\"observe_done\",\"frames_received\":$count}")
+    0u8
+}
+
 priv fn cmd_p2p_ping(endpoint: str) -> u8 needs { std.sys.Stdio, std.sys.Net } {
     let addr = std.sys.SocketAddr.parse(endpoint) catch {
         std.Malformed { .. } => {
@@ -385,6 +415,10 @@ pub fn main() -> u8 {
         if cmd == "devnet-probe" && args.len() >= 3 {
             let override_hash: Option<str> = if args.len() >= 4 { .Some(args[3].clone()) } else { .None }
             return cmd_devnet_probe(args[1], args[2], override_hash)
+        }
+        if cmd == "mainnet-observe" && args.len() >= 4 {
+            let max_frames: u64 = if args.len() >= 5 { std.num.parse_u64(args[4]) ?? 15 } else { 15 }
+            return cmd_mainnet_observe(args[1], args[2], args[3], max_frames)
         }
         if cmd == "devnet-status" && args.len() >= 2 {
             return cmd_devnet_status(args[1])

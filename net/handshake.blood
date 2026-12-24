@@ -263,3 +263,92 @@ pub fn dial_octra_devnet_peer(
     send_frame_tcp(fd, Frame { msg_type: MSG_HELLO_FINISH, payload: move fin_payload })?
     ack
 }
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+pub fn observe_octra_mainnet_peer(
+    addr: std.sys.SocketAddr,
+    cfg: NetworkConfig,
+    seed: [u8; 32],
+    nonce: [u8; 32],
+    max_frames: u64,
+) -> u64 needs { std.sys.Net, std.sys.Stdio } fails { FrameError, OceError, std.sys.IoError, std.Malformed } {
+    let cfg_hash = if cfg.consensus_config_hash.len() == 64 {
+        hash32_from_hex(cfg.consensus_config_hash)?
+    } else {
+        nil_hash()
+    }
+    let best_root = if cfg.checkpoint_state_root.len() == 64 {
+        hash32_from_hex(cfg.checkpoint_state_root)?
+    } else {
+        nil_hash()
+    }
+    let hello = make_signed_p2p_hello(
+        cfg.chain_id,
+        cfg_hash,
+        19000u16,
+        cfg.checkpoint_epoch,
+        best_root,
+        nonce,
+        seed,
+    )
+    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    let fd = std.sys.Net.connect(addr, .Some(timeout))?
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let payload = encode_p2p_hello(hello)
+    send_frame_tcp(fd, Frame { msg_type: MSG_HELLO, payload })?
+    let resp = recv_frame_tcp(fd)?
+    if resp.msg_type != MSG_HELLO_ACK {
+        fail FrameError { msg: "expected MSG_HELLO_ACK (0x02)" }
+    }
+    let ack = decode_p2p_hello_ack(resp.payload.view_of())?
+
+    let fin = P2pHelloFinish {
+        chain_id: hello.chain_id.clone()
+        consensus_config_hash: cfg_hash
+        initiator_node_id: hello.node_id.clone()
+        responder_node_id: ack.hello.node_id.clone()
+        initiator_nonce: hello.nonce
+        responder_nonce: ack.hello.nonce
+        signature: [0u8; 64]
+    }
+    fin.signature = std.crypto.ed25519_sign_bytes(seed, p2p_hello_finish_sign_bytes(fin))
+    let fin_payload = encode_p2p_hello_finish(fin)
+    send_frame_tcp(fd, Frame { msg_type: MSG_HELLO_FINISH, payload: move fin_payload })?
+
+    let sig_ok = verify_p2p_hello(ack.hello)
+    let root_hex = std.enc.hex_32(ack.hello.best_root)
+    write_stdout_line("{\"event\":\"handshake_ok\",\"chain_id\":\"${ack.hello.chain_id}\",\"proto_version\":${ack.hello.proto_version},\"node_addr\":\"${ack.hello.node_addr}\",\"best_epoch\":${ack.hello.best_epoch},\"best_root\":\"$root_hex\",\"sig_valid\":$sig_ok}")
+
+    // Immediately request peer list on the live session.
+    send_frame_tcp(fd, Frame { msg_type: MSG_GET_PEERS, payload: [] })?
+
+    let received: u64 = 0
+    for seq in 1..=max_frames {
+        let f = recv_frame_tcp(fd)?
+        received = seq
+        let name = msg_type_name(f.msg_type)
+        let n = f.payload.len()
+        if f.msg_type == MSG_PING {
+            send_frame_tcp(fd, Frame { msg_type: MSG_PONG, payload: f.payload })?
+            write_stdout_line("{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"pong_sent\":true}")
+        } else if f.msg_type == MSG_PEERS {
+            let r = OceReader.from_bytes(f.payload.view_of())
+            let peer_count = (r.get_u32() catch { OceError { .. } => 0u32 }).to_u64()
+            write_stdout_line("{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"peer_count\":$peer_count}")
+        } else {
+            write_stdout_line("{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n}")
+        }
+    }
+    received
+}
