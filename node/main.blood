@@ -124,6 +124,18 @@ priv fn cmd_verify_tx(raw_json: str) -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
+priv fn cmd_devnet_status(endpoint: str) -> u8 needs { std.sys.Stdio, std.sys.Net } {
+    let addr = std.sys.SocketAddr.parse(endpoint) catch {
+        std.Malformed { .. } => { write_line("error: invalid endpoint $endpoint (expected IP:PORT)"); return 1u8 }
+    }
+    let body = http_get_body(addr, endpoint, "/status") catch {
+        std.sys.IoError { .. } => { write_line("error: io error connecting to $endpoint"); return 1u8 }
+        std.Malformed { .. } => { write_line("error: invalid utf-8 response from $endpoint"); return 1u8 }
+    }
+    write_line(body)
+    0u8
+}
+
 priv fn cmd_devnet_probe(endpoint: str, cfg_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let addr = std.sys.SocketAddr.parse(endpoint) catch {
         std.Malformed { .. } => { write_line("error: invalid endpoint $endpoint"); return 1u8 }
@@ -292,6 +304,9 @@ pub fn main() -> u8 {
         }
         if cmd == "devnet-probe" && args.len() >= 3 {
             return cmd_devnet_probe(args[1], args[2])
+        }
+        if cmd == "devnet-status" && args.len() >= 2 {
+            return cmd_devnet_status(args[1])
         }
         if cmd == "sync-verify" && args.len() >= 3 {
             return cmd_sync_verify(args[1], args[2])

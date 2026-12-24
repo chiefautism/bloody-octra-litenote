@@ -52,6 +52,8 @@ jobs:
 
       - name: Build WebAssembly light client (Linux with wasm-ld)
         if: runner.os == 'Linux'
+        env:
+          BLOOD_CC: clang
         run: |
           blood build octra_wasm --target wasm32-unknown-unknown --emit cdylib -o ./octra_light.wasm
           ls -lh ./octra_light.wasm
