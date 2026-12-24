@@ -155,4 +155,9 @@ test "mainnet P2pHello uses mainnet branch domain tags" {
     assert hm2.chain_id == "octra-mainnet"
     assert hm2.node_id == hm.node_id
     assert verify_p2p_hello(hm2)
+
+    // Verify C_config.network_hash computation from live mainnet execution_profile
+    let exec_prof = hash32_from_hex("19eaf59e801204dd0357b7a6c018884f406772f619899c4537a3ad9a2cde17a9")?
+    let net_hash = mainnet_network_hash("octra-mainnet", exec_prof)
+    assert std.enc.hex_32(net_hash) == "6b59d1b4b8f0236ba84ca6ef92cc6d11186a5b6c2fbdeeed4c6bcf02ad67ee71"
 }

@@ -1,0 +1,129 @@
+// Tests for Octra mainnet state-sync head parsing, freshness checks, and MemFs SHA-256 verification.
+
+priv fn live_mainnet_head_json() -> str {
+    "{\"version\":\"octra-state-sync\",\"mode\":\"live_head\",\"current_epoch\":2876387,\"snapshot_epoch\":2875321,\"head_epoch\":2876386,\"state_root\":\"41c0d9cfedde48b67b6231110a2761c646457fa3bc2d8a7e08307c9eacd21625\",\"txid_hi\":\"173306229\",\"snapshot_status\":\"ready\",\"snapshot_lag\":1065,\"snapshot_lag_limit\":3000}"
+}
+
+test "parse live mainnet state-sync head and verify freshness" {
+    let head = parse_mainnet_sync_head(live_mainnet_head_json())?
+    assert head.version == "octra-state-sync"
+    assert head.mode == "live_head"
+    assert head.current_epoch == 2876387
+    assert head.snapshot_epoch == 2875321
+    assert head.head_epoch == 2876386
+    assert head.state_root == "41c0d9cfedde48b67b6231110a2761c646457fa3bc2d8a7e08307c9eacd21625"
+    assert head.txid_hi == "173306229"
+    assert head.snapshot_status == "ready"
+    assert head.snapshot_lag == 1065
+    assert head.snapshot_lag_limit == 3000
+
+    assert verify_mainnet_head_freshness(head, 2875000)
+    assert verify_mainnet_head_freshness(head, 2875321)
+
+    // Reject if checkpoint is newer than snapshot_epoch
+    assert !verify_mainnet_head_freshness(head, 2875322)
+
+    // Reject if snapshot_lag exceeds snapshot_lag_limit
+    let stale = MainnetSyncHead {
+        version: head.version.clone()
+        mode: head.mode.clone()
+        current_epoch: head.current_epoch
+        snapshot_epoch: head.snapshot_epoch
+        head_epoch: head.head_epoch
+        state_root: head.state_root.clone()
+        txid_hi: head.txid_hi.clone()
+        snapshot_status: head.snapshot_status.clone()
+        snapshot_lag: 3001
+        snapshot_lag_limit: head.snapshot_lag_limit
+    }
+    assert !verify_mainnet_head_freshness(stale, 2875000)
+
+    // Reject if snapshot_status is not ready
+    let building = MainnetSyncHead {
+        version: head.version.clone()
+        mode: head.mode.clone()
+        current_epoch: head.current_epoch
+        snapshot_epoch: head.snapshot_epoch
+        head_epoch: head.head_epoch
+        state_root: head.state_root.clone()
+        txid_hi: head.txid_hi.clone()
+        snapshot_status: "building"
+        snapshot_lag: head.snapshot_lag
+        snapshot_lag_limit: head.snapshot_lag_limit
+    }
+    assert !verify_mainnet_head_freshness(building, 2875000)
+}
+
+test "parse_mainnet_sync_head rejects invalid version, hex, and txid_hi" {
+    let bad_ver = try {
+        let _ = parse_mainnet_sync_head("{\"version\":\"other\",\"mode\":\"live_head\",\"current_epoch\":1,\"snapshot_epoch\":1,\"head_epoch\":1,\"state_root\":\"41c0d9cfedde48b67b6231110a2761c646457fa3bc2d8a7e08307c9eacd21625\",\"txid_hi\":\"1\",\"snapshot_status\":\"ready\",\"snapshot_lag\":0,\"snapshot_lag_limit\":3000}")?
+        true
+    } catch { SyncError { .. } => false }
+    assert !bad_ver
+
+    let bad_root = try {
+        let _ = parse_mainnet_sync_head("{\"version\":\"octra-state-sync\",\"mode\":\"live_head\",\"current_epoch\":1,\"snapshot_epoch\":1,\"head_epoch\":1,\"state_root\":\"NOTHEX\",\"txid_hi\":\"1\",\"snapshot_status\":\"ready\",\"snapshot_lag\":0,\"snapshot_lag_limit\":3000}")?
+        true
+    } catch { SyncError { .. } => false }
+    assert !bad_root
+
+    let bad_txid = try {
+        let _ = parse_mainnet_sync_head("{\"version\":\"octra-state-sync\",\"mode\":\"live_head\",\"current_epoch\":1,\"snapshot_epoch\":1,\"head_epoch\":1,\"state_root\":\"41c0d9cfedde48b67b6231110a2761c646457fa3bc2d8a7e08307c9eacd21625\",\"txid_hi\":\"abc\",\"snapshot_status\":\"ready\",\"snapshot_lag\":0,\"snapshot_lag_limit\":3000}")?
+        true
+    } catch { SyncError { .. } => false }
+    assert !bad_txid
+}
+
+test "verify_mainnet_file_sha256 under MemFs" {
+    provide { std.sys.MemFs } {
+        let payload = std.bytes.of_str("octra-mainnet-head-manifest-payload-v1")
+        let expected_hex = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+        std.sys.Fs.make_dir_all("/sync")?
+        std.sys.Fs.write("/sync/HEAD.json", payload)?
+
+        assert verify_mainnet_file_sha256("/sync/HEAD.json", expected_hex)?
+        assert !verify_mainnet_file_sha256("/sync/HEAD.json", "0000000000000000000000000000000000000000000000000000000000000000")?
+        assert !verify_mainnet_file_sha256("/sync/HEAD.json", "short")?
+    }
+}
+
+test "mainnet sync file manifest parsing, path safety, and chunk verification" {
+    let data = std.bytes.of_str("abcdefghij0123456789")
+    let full_sha = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    let c0_sha = std.enc.hex_32(std.crypto.sha256(data.slice(0, 10).view_of()))
+    let c1_sha = std.enc.hex_32(std.crypto.sha256(data.slice(10, 20).view_of()))
+
+    let file = MainnetSyncFile {
+        path: "chaindata/epoch_0001.bin"
+        size: 20
+        sha256: full_sha
+        chunks: [
+            MainnetSyncChunk { index: 0, offset: 0, size: 10, sha256: c0_sha },
+            MainnetSyncChunk { index: 1, offset: 10, size: 10, sha256: c1_sha },
+        ]
+    }
+    let encoded = std.json.encode(file)
+    let parsed = parse_mainnet_sync_file(encoded)?
+    assert parsed == file
+    assert verify_mainnet_file_chunks(parsed, data.view_of())
+
+    // Corrupted byte fails chunk verification
+    let bad_data = std.bytes.of_str("Xbcdefghij0123456789")
+    assert !verify_mainnet_file_chunks(parsed, bad_data.view_of())
+
+    // Path traversal is rejected by validate_mainnet_sync_file
+    let traversal = MainnetSyncFile {
+        path: "../etc/passwd"
+        size: 20
+        sha256: parsed.sha256.clone()
+        chunks: [
+            MainnetSyncChunk { index: 0, offset: 0, size: 10, sha256: parsed.chunks[0].sha256.clone() },
+            MainnetSyncChunk { index: 1, offset: 10, size: 10, sha256: parsed.chunks[1].sha256.clone() },
+        ]
+    }
+    let traversal_ok = try {
+        validate_mainnet_sync_file(traversal)?
+        true
+    } catch { SyncError { .. } => false }
+    assert !traversal_ok
+}

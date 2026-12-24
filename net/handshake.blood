@@ -44,6 +44,17 @@ pub fn node_id_of_pubkey_for_chain(chain_id: str, pubkey: [u8; 32]) -> str {
     }
 }
 
+// Exact C_config.network_hash (~proto_version=4, program_trust_hash=None, runtime_profile_hash=Some).
+pub fn mainnet_network_hash(chain_id: str, runtime_profile_hash: [u8; 32]) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(chain_id)
+    w.put_u16(4u16)
+    w.put_u8(0u8)
+    w.put_u8(1u8)
+    w.put_hash32(runtime_profile_hash)
+    hash("octra:consensus_network", w.as_bytes())
+}
+
 pub fn p2p_hello_sign_bytes(h: P2pHello) -> [u8; 32] {
     let w = OceWriter.new()
     w.put_str(h.chain_id)
