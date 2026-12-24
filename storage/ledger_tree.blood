@@ -1,0 +1,307 @@
+// In-memory ledger tree loader (from ledger.dat records) and 64-byte BLAKE2b-512 root computation
+// matching Irmin_pack_unix.KV (entries=32, stable_hash=256, contents_length_header=Varint, BLAKE2b-512).
+
+pub const LEDGER_TREE_ENTRIES: u64 = 32
+pub const LEDGER_TREE_STABLE_HASH: u64 = 256
+
+pub struct LedgerTreeError {
+    pub msg: str
+}
+
+pub struct LedgerTree {
+    pub nodes: Set<str>
+    pub values: Map<str, Vec<u8>>
+}
+
+priv struct TreeChildHash {
+    pub step: str
+    pub is_contents: bool
+    pub hash: [u8; 64]
+}
+
+priv fn join_path(path: Vec<str>) -> str {
+    std.text.join(path, "/")
+}
+
+priv fn put_varint(mut out: std.bytes.Bytes, v: u64) {
+    let cur = v
+    while cur >= 128 {
+        out.push_byte(((cur & 0x7f) | 0x80).to_u8())
+        cur = cur >> 7
+    }
+    out.push_byte((cur & 0x7f).to_u8())
+}
+
+pub fn ledger_tree_new() -> LedgerTree {
+    LedgerTree {
+        nodes: Set.new()
+        values: Map.new()
+    }
+}
+
+pub fn ledger_tree_get(tree: LedgerTree, path: Vec<str>) -> Option<Vec<u8>> {
+    if path.len() == 0 {
+        return .None
+    }
+    tree.values.lookup(join_path(path))
+}
+
+pub fn ledger_tree_set(mut tree: LedgerTree, path: Vec<str>, value: Vec<u8>) {
+    if path.len() == 0 {
+        return
+    }
+    // Register all ancestor directories
+    let prefix: Vec<str> = []
+    for i in 0..path.len() - 1 {
+        prefix.push(path[i].clone())
+        let _ = tree.nodes.insert(join_path(prefix))
+    }
+    let key = join_path(path)
+    let _ = tree.nodes.remove(key)
+    tree.values.insert(key, value.slice(0, value.len()))
+}
+
+pub fn ledger_tree_remove(mut tree: LedgerTree, path: Vec<str>) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let key = join_path(path)
+    match tree.values.remove(key) {
+        .Some(_) => true
+        .None => tree.nodes.remove(key)
+    }
+}
+
+pub fn ledger_tree_load_from_records(records: Vec<LedgerDatRecord>) -> LedgerTree fails { LedgerTreeError } {
+    let tree = ledger_tree_new()
+    let seen_paths: Map<u64, Vec<str>> = Map.new()
+    let rec_id: u64 = 0
+    for i in 0..records.len() {
+        rec_id += 1
+        match records[i] {
+            .Node(path) => {
+                if path.len() == 0 {
+                    fail LedgerTreeError { msg: "ledger tree node has empty path" }
+                }
+                let _ = tree.nodes.insert(join_path(path))
+                seen_paths.insert(rec_id, path.clone())
+            }
+            .Value { path, value } => {
+                if path.len() == 0 {
+                    fail LedgerTreeError { msg: "ledger tree value has empty path" }
+                }
+                ledger_tree_set(mut tree, path, value)
+                seen_paths.insert(rec_id, path.clone())
+            }
+            .Ref { path, ref_kind, id, .. } => {
+                if path.len() == 0 {
+                    fail LedgerTreeError { msg: "ledger tree ref has empty path" }
+                }
+                let .Some(src_path) = seen_paths.lookup(id) else {
+                    fail LedgerTreeError { msg: "ledger tree ref target missing: id=$id" }
+                }
+                if ref_kind == 2u8 {
+                    let .Some(val) = ledger_tree_get(tree, src_path) else {
+                        fail LedgerTreeError { msg: "ledger tree ref value missing: id=$id" }
+                    }
+                    ledger_tree_set(mut tree, path, val)
+                } else {
+                    let _ = tree.nodes.insert(join_path(path))
+                }
+                seen_paths.insert(rec_id, path.clone())
+            }
+            .Finish { .. } => ()
+        }
+    }
+    tree
+}
+
+pub fn ledger_tree_hash_contents(raw: [u8]) -> [u8; 64] {
+    let buf = std.bytes.Bytes.with_capacity(10 + raw.len())
+    put_varint(mut buf, raw.len())
+    buf.push_bytes(raw)
+    std.crypto.blake2b_512(buf.view_of())
+}
+
+priv fn step_bucket(depth: u64, step: str) -> u64 {
+    let h = std.crypto.blake2b_512(std.bytes.of_str(step).view_of())
+    let byte_idx = (depth * 5) / 8
+    let bit_off = (depth * 5) % 8
+    let b0 = h[byte_idx % 64].to_u64()
+    let b1 = h[(byte_idx + 1) % 64].to_u64()
+    let combined = b0 | (b1 << 8)
+    (combined >> bit_off) & 0x1f
+}
+
+priv fn hash_stable_node(children: Vec<TreeChildHash>) -> [u8; 64] {
+    let buf = std.bytes.Bytes.new()
+    put_varint(mut buf, children.len())
+    for i in 0..children.len() {
+        let c = children[i]
+        buf.push_byte(if c.is_contents { 1u8 } else { 0u8 })
+        let sraw = std.bytes.of_str(c.step)
+        put_varint(mut buf, sraw.len())
+        buf.push_bytes(sraw.view_of())
+        buf.push_bytes(c.hash)
+    }
+    std.crypto.blake2b_512(buf.view_of())
+}
+
+priv fn hash_inode_tree(depth: u64, children: Vec<TreeChildHash>) -> [u8; 64] {
+    if children.len() <= LEDGER_TREE_STABLE_HASH || depth >= 12 {
+        return hash_stable_node(children)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0x02u8) // Inode tree tag
+    put_varint(mut buf, depth)
+    put_varint(mut buf, children.len())
+    for bucket in 0..LEDGER_TREE_ENTRIES {
+        let sub: Vec<TreeChildHash> = []
+        for i in 0..children.len() {
+            if step_bucket(depth, children[i].step) == bucket {
+                sub.push(TreeChildHash {
+                    step: children[i].step.clone()
+                    is_contents: children[i].is_contents
+                    hash: children[i].hash
+                })
+            }
+        }
+        if sub.len() > 0 {
+            let sub_hash = if sub.len() <= LEDGER_TREE_ENTRIES {
+                hash_stable_node(sub)
+            } else {
+                hash_inode_tree(depth + 1, sub)
+            }
+            buf.push_byte(bucket.to_u8())
+            buf.push_bytes(sub_hash)
+        }
+    }
+    std.crypto.blake2b_512(buf.view_of())
+}
+
+priv fn split_parent_step(full_path: str) -> (str, str) {
+    let parts = full_path.split("/")
+    if parts.len() <= 1 {
+        return ("", full_path.clone())
+    }
+    let parent_parts: Vec<str> = Vec.with_capacity(parts.len() - 1)
+    for i in 0..parts.len() - 1 {
+        parent_parts.push(parts[i].clone())
+    }
+    (std.text.join(parent_parts, "/"), parts[parts.len() - 1].clone())
+}
+
+priv fn path_depth(p: str) -> u64 {
+    if p.len() == 0 {
+        return 0
+    }
+    p.split("/").len()
+}
+
+pub fn ledger_tree_compute_root(tree: LedgerTree) -> [u8; 64] {
+    // Collect all directories (including root "") and determine max depth
+    let all_dirs: Set<str> = Set.new()
+    let _ = all_dirs.insert("")
+    let max_depth: u64 = 0
+
+    let node_items = tree.nodes.items_view()
+    for i in 0..node_items.len() {
+        let p = node_items[i]
+        let _ = all_dirs.insert(p.clone())
+        let d = path_depth(p)
+        if d > max_depth {
+            max_depth = d
+        }
+        // Also ensure all ancestor dirs exist
+        let parts = p.split("/")
+        let cur: Vec<str> = []
+        for k in 0..parts.len() {
+            cur.push(parts[k].clone())
+            let _ = all_dirs.insert(std.text.join(cur, "/"))
+        }
+    }
+
+    let val_keys = tree.values.keys_view()
+    for i in 0..val_keys.len() {
+        let p = val_keys[i]
+        let (parent, _) = split_parent_step(p)
+        let _ = all_dirs.insert(parent.clone())
+        let d = path_depth(parent)
+        if d > max_depth {
+            max_depth = d
+        }
+        if parent.len() > 0 {
+            let parts = parent.split("/")
+            let cur: Vec<str> = []
+            for k in 0..parts.len() {
+                cur.push(parts[k].clone())
+                let _ = all_dirs.insert(std.text.join(cur, "/"))
+            }
+        }
+    }
+
+    // Bottom-up hashing from depth = max_depth down to 0
+    let dir_hashes: Map<str, [u8; 64]> = Map.new()
+    let dir_list = all_dirs.items_view()
+    let d_idx: u64 = 0
+    while d_idx <= max_depth {
+        let cur_depth = max_depth - d_idx
+        for i in 0..dir_list.len() {
+            let dir_path = dir_list[i]
+            if path_depth(dir_path) != cur_depth {
+                continue
+            }
+            // Collect direct child steps (both subdirs and leaf values), sorted by step name
+            let step_names: Vec<str> = []
+            let step_is_contents: Map<str, bool> = Map.new()
+            let step_hashes: Map<str, [u8; 64]> = Map.new()
+
+            for j in 0..val_keys.len() {
+                let vp = val_keys[j]
+                let (par, step) = split_parent_step(vp)
+                if par == dir_path {
+                    let .Some(vbytes) = tree.values.lookup(vp) else { continue }
+                    step_names.push(step.clone())
+                    step_is_contents.insert(step.clone(), true)
+                    step_hashes.insert(step, ledger_tree_hash_contents(vbytes.view_of()))
+                }
+            }
+            for j in 0..dir_list.len() {
+                let dp = dir_list[j]
+                if dp.len() == 0 {
+                    continue
+                }
+                let (par, step) = split_parent_step(dp)
+                if par == dir_path {
+                    let .Some(dh) = dir_hashes.lookup(dp) else { continue }
+                    step_names.push(step.clone())
+                    step_is_contents.insert(step.clone(), false)
+                    step_hashes.insert(step, dh)
+                }
+            }
+
+            step_names.sort()
+            let children: Vec<TreeChildHash> = Vec.with_capacity(step_names.len())
+            for k in 0..step_names.len() {
+                let s = step_names[k]
+                let is_c = step_is_contents.lookup(s) ?? false
+                let .Some(ch) = step_hashes.lookup(s) else { continue }
+                children.push(TreeChildHash {
+                    step: s.clone()
+                    is_contents: is_c
+                    hash: ch
+                })
+            }
+            let node_hash = hash_inode_tree(0, children)
+            dir_hashes.insert(dir_path.clone(), node_hash)
+        }
+        d_idx += 1
+    }
+
+    dir_hashes.lookup("") ?? hash_stable_node([])
+}
+
+pub fn ledger_tree_compute_root_hex(tree: LedgerTree) -> str {
+    let root = ledger_tree_compute_root(tree)
+    std.enc.hex_str(root)
+}

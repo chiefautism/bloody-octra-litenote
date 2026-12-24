@@ -1,0 +1,214 @@
+// Round-trip, signature verification, and malformed-input tests for net/mainnet_codec.blood.
+
+test "mainnet peer record encode decode and Ed25519 verify" {
+    let seed: [u8; 32] = [21u8; 32]
+    let pk = std.crypto.ed25519_public(seed)
+    let node_id = hash_hex("octra:peer_identity", pk)
+    let node_addr = address_from_seed(seed)
+    let rec = MainnetPeerRecord {
+        chain_id: "octra-mainnet"
+        node_id: node_id.clone()
+        node_addr: node_addr.clone()
+        pubkey: pk
+        binary_hash: [0u8; 32]
+        config_hash: hash32_from_hex("6b59d1b4b8f0236ba84ca6ef92cc6d11186a5b6c2fbdeeed4c6bcf02ad67ee71")?
+        host: "51.158.253.221"
+        port: 19000u16
+        features: ["bft", "pex"]
+        ts: 1798150328
+        signature: [0u8; 64]
+    }
+    rec.signature = std.crypto.ed25519_sign_bytes(seed, mainnet_peer_record_sign_bytes(rec))
+    assert mainnet_verify_peer_record(rec)
+
+    let wire = mainnet_encode_peers([move rec])
+    let dec = mainnet_decode_peers(wire.view_of())?
+    assert dec.len() == 1
+    assert dec[0].host == "51.158.253.221"
+    assert dec[0].port == 19000u16
+    assert dec[0].node_addr == node_addr
+    assert dec[0].features.len() == 2
+    assert mainnet_verify_peer_record(dec[0])
+
+    // Tampered signature must fail verification.
+    let bad = dec[0]
+    bad.signature[0] = bad.signature[0] ^ 0xffu8
+    assert !mainnet_verify_peer_record(bad)
+
+    // Trailing byte must fail decode.
+    let extra = wire.clone()
+    extra.push(0x00u8)
+    let trailing_ok = try {
+        let _ = mainnet_decode_peers(extra.view_of())?
+        true
+    } catch { OceError { .. } => false }
+    assert !trailing_ok
+}
+
+test "mainnet 104-byte profile encode decode and Ed25519 verify" {
+    let seed: [u8; 32] = [22u8; 32]
+    let pk = std.crypto.ed25519_public(seed)
+    let node_id = hash_hex("octra:peer_identity", pk)
+    let cfg = hash32_from_hex("6b59d1b4b8f0236ba84ca6ef92cc6d11186a5b6c2fbdeeed4c6bcf02ad67ee71")?
+    let prof = MainnetProfile {
+        epoch: 2876873
+        config_hash: cfg
+        signature: [0u8; 64]
+    }
+    prof.signature = std.crypto.ed25519_sign_bytes(seed, mainnet_profile_sign_bytes("octra-mainnet", node_id, prof))
+
+    let wire = mainnet_encode_profile(prof)
+    assert wire.len() == 104
+    let dec = mainnet_decode_profile(wire.view_of())?
+    assert dec.epoch == 2876873
+    assert std.enc.hex_32(dec.config_hash) == "6b59d1b4b8f0236ba84ca6ef92cc6d11186a5b6c2fbdeeed4c6bcf02ad67ee71"
+    assert mainnet_verify_profile("octra-mainnet", node_id, pk, dec)
+}
+
+test "mainnet tx gossip inv get tx roundtrip and malformed rejection" {
+    let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let inv_wire = mainnet_encode_tx_gossip(MainnetTxGossip.Inv { hashes: [h.clone()] })
+    // 1(v) + 1(kind) + 2(count) + 4(len) + 64(hash) = 72 bytes
+    assert inv_wire.len() == 72
+    let inv_dec = mainnet_decode_tx_gossip(inv_wire.view_of())?
+    assert inv_dec is .Inv { hashes } && hashes.len() == 1 && hashes[0] == h
+
+    let get_wire = mainnet_encode_tx_gossip(MainnetTxGossip.Get { hashes: [h.clone()] })
+    let get_dec = mainnet_decode_tx_gossip(get_wire.view_of())?
+    assert get_dec is .Get { hashes } && hashes.len() == 1 && hashes[0] == h
+
+    let tx_wire = mainnet_encode_tx_gossip(MainnetTxGossip.Tx { tx_hash: h.clone(), tx_json: "{\"nonce\":1}" })
+    let tx_dec = mainnet_decode_tx_gossip(tx_wire.view_of())?
+    assert tx_dec is .Tx { tx_hash, tx_json } && tx_hash == h && tx_json == "{\"nonce\":1}"
+
+    // Bad version rejected.
+    let bad_v = inv_wire.clone()
+    bad_v[0] = 9u8
+    let bad_ok = try {
+        let _ = mainnet_decode_tx_gossip(bad_v.view_of())?
+        true
+    } catch { OceError { .. } => false }
+    assert !bad_ok
+}
+
+test "mainnet round sync and vote encode decode and Ed25519 verify" {
+    let seed: [u8; 32] = [23u8; 32]
+    let pk = std.crypto.ed25519_public(seed)
+    let val_addr = address_from_seed(seed)
+
+    let rs = MainnetRoundSync {
+        chain_id: "octra-mainnet"
+        epoch_id: 2876873
+        round: 0u32
+        step: 2u8
+        request: false
+        validator: val_addr.clone()
+        signature: [0u8; 64]
+    }
+    rs.signature = std.crypto.ed25519_sign_bytes(seed, mainnet_round_sync_sign_bytes(rs))
+    let rs_wire = mainnet_encode_round_sync(rs)
+    let rs_dec = mainnet_decode_round_sync(rs_wire.view_of())?
+    assert rs_dec.epoch_id == 2876873
+    assert rs_dec.round == 0u32
+    assert mainnet_round_step_name(rs_dec.step) == "Prevote"
+    assert rs_dec.validator == val_addr
+    assert mainnet_verify_round_sync(rs_dec, pk)
+
+    let pid = hash("pid", std.bytes.of_str("p1").view_of())
+    let v = MainnetVote {
+        chain_id: "octra-mainnet"
+        epoch_id: 2876873
+        round: 1u32
+        vote_type: 2u8
+        proposal_id: pid
+        validator: val_addr.clone()
+        signature: [0u8; 64]
+    }
+    v.signature = std.crypto.ed25519_sign_bytes(seed, mainnet_vote_sign_bytes(v))
+    let v_wire = mainnet_encode_vote(v)
+    let v_dec = mainnet_decode_vote(v_wire.view_of())?
+    assert mainnet_vote_type_name(v_dec.vote_type) == "Precommit"
+    assert mainnet_verify_vote(v_dec, pk)
+}
+
+test "mainnet propose finalize epoch broadcast and queries decode" {
+    // Build a valid v4 Propose wire payload (no parent_commit)
+    let w = OceWriter.new()
+    w.put_str("octra-mainnet")
+    w.put_u64(2876874)
+    w.put_u32(0u32)
+    w.put_u8(0u8) // valid_round = None
+    // EpochHeader v4
+    w.put_u16(4u16)
+    w.put_str("octra-mainnet")
+    w.put_u64(2876874)
+    w.put_hash32([1u8; 32])
+    w.put_hash32([2u8; 32])
+    w.put_hash32([3u8; 32])
+    w.put_hash32([4u8; 32])
+    w.put_hash32([5u8; 32])
+    w.put_str("octProposer")
+    w.put_u64(173313500)
+    w.put_u64(0)
+    // tx_hashes (1)
+    w.put_u32(1u32)
+    w.put_hash32([6u8; 32])
+    // parent_commit = None
+    w.put_u8(0u8)
+    w.put_str("octProposer")
+    w.put_bytes([7u8; 64])
+    let p_sum = mainnet_decode_propose_summary(w.as_bytes())?
+    assert p_sum.epoch_id == 2876874 && p_sum.tx_count == 1 && !p_sum.has_parent_commit && p_sum.proposer == "octProposer"
+
+    // Build a valid v4 Finalize wire payload (0 precommits, no parent_commit)
+    let wf = OceWriter.new()
+    wf.put_str("octra-mainnet")
+    wf.put_u64(2876874)
+    wf.put_u32(0u32)
+    wf.put_u16(4u16)
+    wf.put_str("octra-mainnet")
+    wf.put_u64(2876874)
+    wf.put_hash32([1u8; 32])
+    wf.put_hash32([2u8; 32])
+    wf.put_hash32([3u8; 32])
+    wf.put_hash32([4u8; 32])
+    wf.put_hash32([5u8; 32])
+    wf.put_str("octProposer")
+    wf.put_u64(173313500)
+    wf.put_u64(0)
+    wf.put_hash32([8u8; 32])
+    wf.put_u32(0u32)
+    wf.put_u8(0u8)
+    let f_sum = mainnet_decode_finalize_summary(wf.as_bytes())?
+    assert f_sum.epoch_id == 2876874 && f_sum.precommit_count == 0 && !f_sum.has_parent_commit
+
+    // EpochBroadcast roundtrip
+    let eb = MainnetEpochBroadcast {
+        epoch_id: 2876874
+        root: "4ba3f2d63c8da661804abe93198771a1e8cd12d13a3f2ae92af8bcbaaba599e5"
+        confirmed_count: 2u32
+        producer: "octProducer"
+        txs_serialized: ["{\"tx\":1}", "{\"tx\":2}"]
+    }
+    let eb_wire = mainnet_encode_epoch_broadcast(eb)
+    let eb_dec = mainnet_decode_epoch_broadcast(eb_wire.view_of())?
+    assert eb_dec.epoch_id == 2876874 && eb_dec.confirmed_count == 2u32 && eb_dec.txs_serialized.len() == 2
+
+    // CatchupRangeQuery & BundleQuery roundtrips
+    let cq = MainnetCatchupRangeQuery {
+        chain_id: "octra-mainnet"
+        request_id: "req-1"
+        from_epoch: 2876800
+        max_epochs: 8u32
+    }
+    let cq_dec = mainnet_decode_catchup_range_query(mainnet_encode_catchup_range_query(cq).view_of())?
+    assert cq_dec.from_epoch == 2876800 && cq_dec.max_epochs == 8u32
+
+    let bq = MainnetBundleQuery {
+        chain_id: "octra-mainnet"
+        epoch_id: 2876874
+        proposal_id: [9u8; 32]
+    }
+    let bq_dec = mainnet_decode_bundle_query(mainnet_encode_bundle_query(bq).view_of())?
+    assert bq_dec.epoch_id == 2876874 && bq_dec.proposal_id[0] == 9u8
+}

@@ -1,0 +1,586 @@
+// Deterministic mainnet epoch execution engine matching
+// lite_node_mainnet/lib/core/{epoch_exec.ml,fee_policy.ml,reward_policy.ml,validator_policy.ml}.
+
+pub const EPOCH_EXEC_UNITS_PER_OCT: u64 = 1000000
+pub const EPOCH_EXEC_MAX_SUPPLY: u64 = 1000000000000000
+pub const EPOCH_EXEC_FEE_BURN_NUM: u64 = 1
+pub const EPOCH_EXEC_FEE_BURN_DEN: u64 = 5
+pub const EPOCH_EXEC_PROPOSER_NUM: u64 = 7
+pub const EPOCH_EXEC_PROPOSER_DEN: u64 = 10
+pub const EPOCH_EXEC_MIN_BOND: u64 = 1000000
+
+pub struct EpochExecError {
+    pub msg: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct EpochExecFeeSplit {
+    pub burned: u64
+    pub rewarded: u64
+}
+
+pub struct EpochExecValidator {
+    pub address: str
+    pub weight: u64
+}
+
+pub struct EpochExecConfig {
+    pub chain_id: str
+    pub fee_burn_active: bool
+    pub base_reward: u64
+    pub proposer_addr: str
+    pub validators: Vec<EpochExecValidator>
+    pub excluded_validators: Vec<str>
+}
+
+pub struct EpochExecState {
+    pub prev_eic_root: str
+    pub emission_remaining: u64
+    pub total_supply: u64
+    pub supply_retired: u64
+    pub bonded_stakes: Map<str, u64>
+    pub exiting_validators: Set<str>
+    pub slashed_validators: Set<str>
+}
+
+pub struct EpochExecReceipt {
+    pub tx_hash: str
+    pub from: str
+    pub nonce: u64
+    pub ok: bool
+    pub fee_micro: u64
+    pub burned_micro: u64
+    pub error: str
+}
+
+@derive(Eq, Show)
+pub struct RewardPlan {
+    pub base_reward: u64
+    pub fees_burned: u64
+    pub fees_rewarded: u64
+    pub total_reward: u64
+    pub reward_burned: u64
+    pub proposer_total: u64
+    pub each_validator: u64
+    pub remainder: u64
+    pub new_emission_remaining: u64
+    pub new_total_supply: u64
+    pub new_supply_retired: u64
+    pub supply_tracking_active: bool
+}
+
+pub struct RewardPlanCredit {
+    pub address: str
+    pub amount: u64
+}
+
+pub struct EpochExecSummary {
+    pub epoch_id: u64
+    pub tx_confirmed: u64
+    pub tx_rejected: u64
+    pub fees_total: u64
+    pub fees_burned: u64
+    pub coins_burned: u64
+    pub reward_plan: RewardPlan
+    pub ledger_state_root: str
+    pub epoch_index_hash: str
+    pub epoch_index_root: str
+    pub folded_state_root: str
+    pub execution_profile_digest: str
+    pub receipts: Vec<EpochExecReceipt>
+}
+
+pub fn EpochExecState.new(initial_supply: u64) -> EpochExecState {
+    let emission = if initial_supply <= EPOCH_EXEC_MAX_SUPPLY {
+        EPOCH_EXEC_MAX_SUPPLY - initial_supply
+    } else {
+        0
+    }
+    EpochExecState {
+        prev_eic_root: eic_genesis_root()
+        emission_remaining: emission
+        total_supply: initial_supply
+        supply_retired: 0
+        bonded_stakes: Map.new()
+        exiting_validators: Set.new()
+        slashed_validators: Set.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic consensus transaction ordering (Transaction.compare_consensus)
+// ---------------------------------------------------------------------------
+
+priv fn epoch_exec_clone_tx(tx: Transaction) -> Transaction {
+    Transaction {
+        from: tx.from.clone()
+        to_: tx.to_.clone()
+        amount: tx.amount.clone()
+        nonce: tx.nonce
+        ou: tx.ou.clone()
+        timestamp_json: tx.timestamp_json.clone()
+        signature: tx.signature.clone()
+        public_key: match tx.public_key {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        message: match tx.message {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        op_type: tx.op_type
+        encrypted_data: match tx.encrypted_data {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+    }
+}
+
+priv fn epoch_exec_cmp_str(a: str, b: str) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb {
+            return .Less
+        }
+        if ca > cb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn epoch_exec_compare_tx(a: Transaction, b: Transaction) -> Ordering {
+    let sender = epoch_exec_cmp_str(a.from, b.from)
+    if sender != .Equal {
+        return sender
+    }
+    if a.nonce < b.nonce {
+        return .Less
+    }
+    if a.nonce > b.nonce {
+        return .Greater
+    }
+    let ha = tx_hash(a) catch { TxError { .. } => a.signature.clone() }
+    let hb = tx_hash(b) catch { TxError { .. } => b.signature.clone() }
+    epoch_exec_cmp_str(ha, hb)
+}
+
+pub fn epoch_exec_order_txs(txs: Vec<Transaction>) -> Vec<Transaction> {
+    let out: Vec<Transaction> = Vec.with_capacity(txs.len())
+    for i in 0..txs.len() {
+        out.push(epoch_exec_clone_tx(txs[i]))
+    }
+    out.sort_by { a, b => epoch_exec_compare_tx(a, b) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fee burn & reward plan math (fee_policy.ml, reward_policy.ml, epoch_exec.ml)
+// ---------------------------------------------------------------------------
+
+pub fn epoch_exec_fee_split(fee_burn_active: bool, confirmed_fees: u64) -> EpochExecFeeSplit {
+    let burned = if fee_burn_active {
+        (confirmed_fees * EPOCH_EXEC_FEE_BURN_NUM) / EPOCH_EXEC_FEE_BURN_DEN
+    } else {
+        0
+    }
+    EpochExecFeeSplit {
+        burned
+        rewarded: confirmed_fees - burned
+    }
+}
+
+pub fn reward_plan_build_with_base(
+    fee_burn_active: bool,
+    supply_retired: u64,
+    base_reward: u64,
+    validator_count: u64,
+    emission_remaining: u64,
+    confirmed_fees: u64,
+    prev_supply: u64,
+) -> RewardPlan fails { EpochExecError } {
+    if validator_count == 0 {
+        fail EpochExecError { msg: "reward plan requires active validators" }
+    }
+    if prev_supply > EPOCH_EXEC_MAX_SUPPLY {
+        fail EpochExecError { msg: "prev supply exceeds max supply" }
+    }
+    let headroom = EPOCH_EXEC_MAX_SUPPLY - prev_supply
+    if base_reward > emission_remaining {
+        fail EpochExecError { msg: "base reward exceeds emission reserve" }
+    }
+    if base_reward > headroom {
+        fail EpochExecError { msg: "base reward exceeds supply headroom" }
+    }
+    let fee_split = epoch_exec_fee_split(fee_burn_active, confirmed_fees)
+    let total_reward = base_reward + fee_split.rewarded
+    let proposer_cut = (total_reward * EPOCH_EXEC_PROPOSER_NUM) / EPOCH_EXEC_PROPOSER_DEN
+    let validator_pool = total_reward - proposer_cut
+    let each_validator = validator_pool / validator_count
+    let remainder = validator_pool - each_validator * validator_count
+    let proposer_total = proposer_cut + remainder
+
+    let new_emission_remaining = emission_remaining - base_reward
+    let supply_plus_base = prev_supply + base_reward
+    if fee_split.burned > supply_plus_base {
+        fail EpochExecError { msg: "fee burn exceeds total supply" }
+    }
+    let new_total_supply = supply_plus_base - fee_split.burned
+    let new_supply_retired = supply_retired + fee_split.burned
+    if fee_burn_active
+        && (new_total_supply + new_emission_remaining + new_supply_retired) != EPOCH_EXEC_MAX_SUPPLY {
+        fail EpochExecError { msg: "supply envelope transition mismatch" }
+    }
+    RewardPlan {
+        base_reward
+        fees_burned: fee_split.burned
+        fees_rewarded: fee_split.rewarded
+        total_reward
+        reward_burned: 0
+        proposer_total
+        each_validator
+        remainder
+        new_emission_remaining
+        new_total_supply
+        new_supply_retired
+        supply_tracking_active: fee_burn_active
+    }
+}
+
+priv fn epoch_exec_is_excluded(excluded: Vec<str>, addr: str) -> bool {
+    for i in 0..excluded.len() {
+        if excluded[i] == addr {
+            return true
+        }
+    }
+    false
+}
+
+pub fn reward_plan_distribute_weighted(
+    move base_plan: RewardPlan,
+    proposer_addr: str,
+    validators: Vec<EpochExecValidator>,
+    excluded: Vec<str>,
+) -> (RewardPlan, Vec<RewardPlanCredit>) fails { EpochExecError } {
+    let plan = move base_plan
+    if validators.len() == 0 {
+        fail EpochExecError { msg: "reward distribution requires validators" }
+    }
+    let total_weight: u64 = 0
+    for i in 0..validators.len() {
+        total_weight += validators[i].weight
+    }
+    if total_weight == 0 {
+        fail EpochExecError { msg: "validator total weight must be positive" }
+    }
+    let proposer_cut = (plan.total_reward * EPOCH_EXEC_PROPOSER_NUM) / EPOCH_EXEC_PROPOSER_DEN
+    let validator_pool = plan.total_reward - proposer_cut
+
+    let credits_map: Map<str, u64> = Map.new()
+    let distributed_pool: u64 = 0
+    let burned_penalties: u64 = 0
+
+    for i in 0..validators.len() {
+        let v = validators[i]
+        let share = (validator_pool * v.weight) / total_weight
+        distributed_pool += share
+        if epoch_exec_is_excluded(excluded, v.address) {
+            burned_penalties += share
+        } else if share > 0 {
+            let prev = credits_map.lookup(v.address) ?? 0
+            credits_map.insert(v.address.clone(), prev + share)
+        }
+    }
+
+    let pool_rem = validator_pool - distributed_pool
+    let proposer_amt = proposer_cut + pool_rem
+    if epoch_exec_is_excluded(excluded, proposer_addr) {
+        burned_penalties += proposer_amt
+        plan.proposer_total = 0
+    } else {
+        plan.proposer_total = proposer_amt
+        if proposer_amt > 0 {
+            let prev = credits_map.lookup(proposer_addr) ?? 0
+            credits_map.insert(proposer_addr.clone(), prev + proposer_amt)
+        }
+    }
+
+    plan.remainder = pool_rem
+    plan.reward_burned = burned_penalties
+    if burned_penalties > 0 {
+        if burned_penalties > plan.new_total_supply {
+            fail EpochExecError { msg: "reward burn exceeds supply" }
+        }
+        plan.new_total_supply -= burned_penalties
+        plan.new_supply_retired += burned_penalties
+    }
+
+    let keys = credits_map.keys_view()
+    let sorted_keys: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        sorted_keys.push(keys[i].clone())
+    }
+    sorted_keys.sort()
+    let out: Vec<RewardPlanCredit> = Vec.with_capacity(sorted_keys.len())
+    for i in 0..sorted_keys.len() {
+        let addr = sorted_keys[i]
+        let amt = credits_map.lookup(addr) ?? 0
+        out.push(RewardPlanCredit { address: addr.clone(), amount: amt })
+    }
+    (plan, out)
+}
+
+pub fn epoch_exec_profile_digest(cfg: EpochExecConfig) -> str {
+    let w = OceWriter.new()
+    w.put_str(cfg.chain_id)
+    w.put_bool(cfg.fee_burn_active)
+    w.put_u64(cfg.base_reward)
+    w.put_u64(EPOCH_EXEC_FEE_BURN_NUM)
+    w.put_u64(EPOCH_EXEC_FEE_BURN_DEN)
+    w.put_u64(EPOCH_EXEC_PROPOSER_NUM)
+    w.put_u64(EPOCH_EXEC_PROPOSER_DEN)
+    hash_hex("octra:execution_profile:v1", w.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic epoch execution driver
+// ---------------------------------------------------------------------------
+
+pub fn epoch_exec_run(
+    mut ledger: Ledger,
+    mut state: EpochExecState,
+    cfg: EpochExecConfig,
+    raw_txs: Vec<Transaction>,
+) -> EpochExecSummary fails { EpochExecError } {
+    let ordered = epoch_exec_order_txs(raw_txs)
+    let start_txid = ledger.txid_hi + 1
+    let confirmed_hashes: Vec<str> = []
+    let receipts: Vec<EpochExecReceipt> = Vec.with_capacity(ordered.len())
+
+    let tx_confirmed: u64 = 0
+    let tx_rejected: u64 = 0
+    let fees_total: u64 = 0
+    let coins_burned: u64 = 0
+
+    for i in 0..ordered.len() {
+        let tx = ordered[i]
+        let h = tx_hash(tx) catch {
+            TxError { msg, .. } => {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt {
+                    tx_hash: ""
+                    from: tx.from.clone()
+                    nonce: tx.nonce
+                    ok: false
+                    fee_micro: 0
+                    burned_micro: 0
+                    error: msg
+                })
+                continue
+            }
+        }
+        let amount = std.num.parse_u64(tx.amount) catch {
+            std.Malformed { .. } => {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "invalid_amount" })
+                continue
+            }
+            std.Overflow { .. } => {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "amount_overflow" })
+                continue
+            }
+        }
+        let fee = std.num.parse_u64(tx.ou) catch {
+            std.Malformed { .. } => {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "invalid_ou" })
+                continue
+            }
+            std.Overflow { .. } => {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "ou_overflow" })
+                continue
+            }
+        }
+        let min_fee = ou_cost(tx)
+        if fee < min_fee {
+            tx_rejected += 1
+            receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "ou_below_min" })
+            continue
+        }
+        let sender = ledger.get_account(tx.from)
+        if tx.nonce != sender.nonce + 1 {
+            tx_rejected += 1
+            receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "nonce_mismatch" })
+            continue
+        }
+
+        let burned_this: u64 = 0
+        if tx.op_type == .Standard {
+            if sender.balance < amount + fee {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "insufficient_balance" })
+                continue
+            }
+            sender.balance -= amount + fee
+            sender.nonce = tx.nonce
+            ledger.accounts.insert(tx.from.clone(), move sender)
+            if amount > 0 {
+                let recipient = ledger.get_account(tx.to_)
+                recipient.balance += amount
+                ledger.accounts.insert(tx.to_.clone(), move recipient)
+            }
+        } else if tx.op_type == .Op01Burn {
+            if amount == 0 || sender.balance < amount + fee {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "op01_burn_rejected" })
+                continue
+            }
+            sender.balance -= amount + fee
+            sender.nonce = tx.nonce
+            ledger.accounts.insert(tx.from.clone(), move sender)
+            burned_this = amount
+            coins_burned += amount
+        } else if tx.op_type == .ValidatorBond {
+            if amount < EPOCH_EXEC_MIN_BOND || sender.balance < amount + fee {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "validator_bond_rejected" })
+                continue
+            }
+            sender.balance -= amount + fee
+            sender.nonce = tx.nonce
+            ledger.accounts.insert(tx.from.clone(), move sender)
+            let prev_bond = state.bonded_stakes.lookup(tx.from) ?? 0
+            state.bonded_stakes.insert(tx.from.clone(), prev_bond + amount)
+        } else if tx.op_type == .ValidatorExit {
+            if sender.balance < fee {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "insufficient_balance" })
+                continue
+            }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            ledger.accounts.insert(tx.from.clone(), move sender)
+            let _ = state.exiting_validators.insert(tx.from.clone())
+        } else if tx.op_type == .ValidatorEvidence {
+            if sender.balance < fee {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "insufficient_balance" })
+                continue
+            }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            ledger.accounts.insert(tx.from.clone(), move sender)
+            let _ = state.slashed_validators.insert(tx.to_.clone())
+            let offender_bond = state.bonded_stakes.lookup(tx.to_) ?? 0
+            if offender_bond > 0 {
+                state.bonded_stakes.insert(tx.to_.clone(), 0)
+                burned_this = offender_bond
+                coins_burned += offender_bond
+            }
+        } else {
+            if sender.balance < fee {
+                tx_rejected += 1
+                receipts.push(EpochExecReceipt { tx_hash: h, from: tx.from.clone(), nonce: tx.nonce, ok: false, fee_micro: 0, burned_micro: 0, error: "insufficient_balance" })
+                continue
+            }
+            sender.balance -= fee
+            sender.nonce = tx.nonce
+            ledger.accounts.insert(tx.from.clone(), move sender)
+        }
+
+        ledger.txid_hi += 1
+        ledger.tx_archive.insert(h.clone(), ledger.head_epoch + 1)
+        confirmed_hashes.push(h.clone())
+        tx_confirmed += 1
+        fees_total += fee
+        receipts.push(EpochExecReceipt {
+            tx_hash: h
+            from: tx.from.clone()
+            nonce: tx.nonce
+            ok: true
+            fee_micro: fee
+            burned_micro: burned_this
+            error: ""
+        })
+    }
+
+    // Apply explicit coin/slashing burns to supply before building reward plan
+    if coins_burned > state.total_supply {
+        fail EpochExecError { msg: "coin burn exceeds total supply" }
+    }
+    state.total_supply -= coins_burned
+    state.supply_retired += coins_burned
+
+    // Merge config excluded validators with slashed validators
+    let excluded: Vec<str> = Vec.with_capacity(cfg.excluded_validators.len() + state.slashed_validators.len())
+    for i in 0..cfg.excluded_validators.len() {
+        excluded.push(cfg.excluded_validators[i].clone())
+    }
+    let slashed_items = state.slashed_validators.items_view()
+    for i in 0..slashed_items.len() {
+        if !epoch_exec_is_excluded(excluded, slashed_items[i]) {
+            excluded.push(slashed_items[i].clone())
+        }
+    }
+
+    let base_plan = reward_plan_build_with_base(
+        cfg.fee_burn_active,
+        state.supply_retired,
+        cfg.base_reward,
+        cfg.validators.len(),
+        state.emission_remaining,
+        fees_total,
+        state.total_supply,
+    )?
+    let (final_plan, credits) = reward_plan_distribute_weighted(
+        move base_plan,
+        cfg.proposer_addr,
+        cfg.validators,
+        excluded,
+    )?
+
+    for i in 0..credits.len() {
+        ledger.credit(credits[i].address, credits[i].amount)
+    }
+
+    state.emission_remaining = final_plan.new_emission_remaining
+    state.total_supply = final_plan.new_total_supply
+    state.supply_retired = final_plan.new_supply_retired
+
+    let epoch_id = ledger.head_epoch + 1
+    let ledger_summary = ledger.commit_epoch(tx_confirmed)
+    let eic_step = eic_next_root_from_hashes(state.prev_eic_root, epoch_id, start_txid, confirmed_hashes) catch {
+        EicError { msg } => fail EpochExecError { msg }
+    }
+    state.prev_eic_root = eic_step.epoch_index_root.clone()
+    let folded = eic_folded_state_root(ledger_summary.state_root, eic_step.epoch_index_root) catch {
+        EicError { msg } => fail EpochExecError { msg }
+    }
+    let profile_digest = epoch_exec_profile_digest(cfg)
+
+    EpochExecSummary {
+        epoch_id
+        tx_confirmed
+        tx_rejected
+        fees_total
+        fees_burned: final_plan.fees_burned
+        coins_burned
+        reward_plan: final_plan
+        ledger_state_root: ledger_summary.state_root
+        epoch_index_hash: eic_step.epoch_hash
+        epoch_index_root: eic_step.epoch_index_root
+        folded_state_root: folded
+        execution_profile_digest: profile_digest
+        receipts
+    }
+}

@@ -1,0 +1,197 @@
+// Tests for storage/epoch_exec.blood: permutation invariance, fee & burn accounting,
+// weighted validator reward & penalty distribution, slashing/bonding, and multi-epoch EIC folding.
+
+priv fn ee_seed(k: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = k + i.to_u8()
+    }
+    s
+}
+
+priv fn ee_make_tx(
+    from: str,
+    to_: str,
+    amount: str,
+    nonce: u64,
+    ou: str,
+    op_type: OpType,
+    seed: [u8; 32],
+) -> Transaction {
+    let tx = Transaction {
+        from: from.clone()
+        to_: to_.clone()
+        amount: amount.clone()
+        nonce
+        ou: ou.clone()
+        timestamp_json: "1700000000.0"
+        signature: ""
+        public_key: .None
+        message: .None
+        op_type
+        encrypted_data: .None
+    }
+    sign_tx(tx, seed) catch { TxError { .. } => tx }
+}
+
+priv fn ee_make_cfg(proposer: str, v1: str, v2: str, v3: str, fee_burn: bool, base_reward: u64, excluded: Vec<str>) -> EpochExecConfig {
+    EpochExecConfig {
+        chain_id: "octra-mainnet"
+        fee_burn_active: fee_burn
+        base_reward
+        proposer_addr: proposer.clone()
+        validators: [
+            EpochExecValidator { address: v1.clone(), weight: 500 }
+            EpochExecValidator { address: v2.clone(), weight: 300 }
+            EpochExecValidator { address: v3.clone(), weight: 200 }
+        ]
+        excluded_validators: excluded.clone()
+    }
+}
+
+test "epoch_exec permutation invariance: shuffled mempool produces identical folded_state_root" {
+    let s_alice = ee_seed(1u8)
+    let s_bob = ee_seed(2u8)
+    let s_carol = ee_seed(3u8)
+    let alice = address_from_seed(s_alice)
+    let bob = address_from_seed(s_bob)
+    let carol = address_from_seed(s_carol)
+
+    let tx_a1 = ee_make_tx(alice, bob, "5000", 1, "2000", .Standard, s_alice)
+    let tx_a2 = ee_make_tx(alice, carol, "3000", 2, "2000", .Standard, s_alice)
+    let tx_b1 = ee_make_tx(bob, carol, "1500", 1, "2000", .Standard, s_bob)
+
+    let l1 = Ledger.new()
+    l1.credit(alice, 100000)
+    l1.credit(bob, 100000)
+    let st1 = EpochExecState.new(200000)
+    let cfg1 = ee_make_cfg(alice, alice, bob, carol, true, 10000, [])
+    let sum1 = epoch_exec_run(mut l1, mut st1, cfg1, [tx_a1, tx_a2, tx_b1]) catch {
+        EpochExecError { .. } => { assert false; return }
+    }
+
+    // Re-create transactions in a shuffled order
+    let tx_a1_b = ee_make_tx(alice, bob, "5000", 1, "2000", .Standard, s_alice)
+    let tx_a2_b = ee_make_tx(alice, carol, "3000", 2, "2000", .Standard, s_alice)
+    let tx_b1_b = ee_make_tx(bob, carol, "1500", 1, "2000", .Standard, s_bob)
+
+    let l2 = Ledger.new()
+    l2.credit(alice, 100000)
+    l2.credit(bob, 100000)
+    let st2 = EpochExecState.new(200000)
+    let cfg2 = ee_make_cfg(alice, alice, bob, carol, true, 10000, [])
+    let sum2 = epoch_exec_run(mut l2, mut st2, cfg2, [tx_b1_b, tx_a2_b, tx_a1_b]) catch {
+        EpochExecError { .. } => { assert false; return }
+    }
+
+    assert sum1.tx_confirmed == 3
+    assert sum2.tx_confirmed == 3
+    assert sum1.ledger_state_root == sum2.ledger_state_root
+    assert sum1.epoch_index_hash == sum2.epoch_index_hash
+    assert sum1.epoch_index_root == sum2.epoch_index_root
+    assert sum1.folded_state_root == sum2.folded_state_root
+    assert sum1.execution_profile_digest == sum2.execution_profile_digest
+}
+
+test "epoch_exec fee burn 1/5, reward 70/30 split, Op01Burn, and strict supply envelope conservation" {
+    let s_alice = ee_seed(11u8)
+    let s_v1 = ee_seed(12u8)
+    let s_v2 = ee_seed(13u8)
+    let s_v3 = ee_seed(14u8)
+    let alice = address_from_seed(s_alice)
+    let v1 = address_from_seed(s_v1)
+    let v2 = address_from_seed(s_v2)
+    let v3 = address_from_seed(s_v3)
+
+    let initial_supply: u64 = 5000000
+    let ledger = Ledger.new()
+    ledger.credit(alice, initial_supply)
+    let state = EpochExecState.new(initial_supply)
+
+    // Standard transfer (fee 5000) + Op01Burn (burn 25000, fee 5000) + rejected low-ou tx
+    let tx1 = ee_make_tx(alice, v2, "10000", 1, "5000", .Standard, s_alice)
+    let tx2 = ee_make_tx(alice, v2, "25000", 2, "5000", .Op01Burn, s_alice)
+    let tx_bad = ee_make_tx(alice, v2, "100", 3, "1", .Standard, s_alice)
+
+    let cfg = ee_make_cfg(v1, v1, v2, v3, true, 10000, [v3.clone()])
+    let summary = epoch_exec_run(mut ledger, mut state, cfg, [tx1, tx2, tx_bad]) catch {
+        EpochExecError { .. } => { assert false; return }
+    }
+
+    assert summary.tx_confirmed == 2
+    assert summary.tx_rejected == 1
+    assert summary.fees_total == 10000
+    // 1/5 of 10000 fees burned = 2000; 8000 rewarded
+    assert summary.fees_burned == 2000
+    assert summary.reward_plan.fees_rewarded == 8000
+    assert summary.coins_burned == 25000
+    // Total reward = 10000 base + 8000 fees = 18000
+    // Proposer cut = 70% = 12600; validator pool = 5400
+    // Weights: v1=500 (2700), v2=300 (1620), v3=200 (1080 -> excluded => burned!)
+    assert summary.reward_plan.total_reward == 18000
+    assert summary.reward_plan.proposer_total == 12600
+    assert summary.reward_plan.reward_burned == 1080
+
+    // Supply envelope invariant: total_supply + emission_remaining + supply_retired == MAX_SUPPLY
+    assert (state.total_supply + state.emission_remaining + state.supply_retired) == EPOCH_EXEC_MAX_SUPPLY
+
+    // Account balances sum MUST equal state.total_supply!
+    let bal_sum = ledger.get_account(alice).balance
+        + ledger.get_account(v1).balance
+        + ledger.get_account(v2).balance
+        + ledger.get_account(v3).balance
+    assert bal_sum == state.total_supply
+    assert ledger.get_account(v3).balance == 0
+}
+
+test "epoch_exec multi-epoch replay with bonding, slashing, and EIC golden empty-epoch match" {
+    let s_v1 = ee_seed(21u8)
+    let s_v2 = ee_seed(22u8)
+    let s_v3 = ee_seed(23u8)
+    let v1 = address_from_seed(s_v1)
+    let v2 = address_from_seed(s_v2)
+    let v3 = address_from_seed(s_v3)
+
+    // Replay genesis epoch 0 + epochs 1..=10 and verify EIC root matches wallet_opening.json golden vector!
+    let ledger = Ledger.new()
+    ledger.credit(v1, 10000000)
+    let state = EpochExecState.new(10000000)
+    let ep0 = eic_next_root(state.prev_eic_root, 0, []) catch { EicError { .. } => { assert false; return } }
+    state.prev_eic_root = ep0.epoch_index_root
+    let last_eic_hash = ""
+    let last_eic_root = ""
+    for _ in 1..=10u64 {
+        let cfg = ee_make_cfg(v1, v1, v2, v3, true, 0, [])
+        let sum = epoch_exec_run(mut ledger, mut state, cfg, []) catch {
+            EpochExecError { .. } => { assert false; return }
+        }
+        last_eic_hash = sum.epoch_index_hash
+        last_eic_root = sum.epoch_index_root
+    }
+    assert last_eic_hash == "f5842eaff3d885b9e057436222f9a41724a488496bdd5dc7304f61ad793cc11f"
+    assert last_eic_root == "7e9fb1cc3fc42e5513a0113e04b9c67596c4366df7bf0ec2bafc74de0b67b92c"
+
+    // Epoch 11: v1 bonds 2_000_000 (above EPOCH_EXEC_MIN_BOND = 1_000_000)
+    let bond_tx = ee_make_tx(v1, v1, "2000000", 1, "20000", .ValidatorBond, s_v1)
+    let cfg11 = ee_make_cfg(v1, v1, v2, v3, true, 0, [])
+    let sum11 = epoch_exec_run(mut ledger, mut state, cfg11, [bond_tx]) catch {
+        EpochExecError { .. } => { assert false; return }
+    }
+    assert sum11.tx_confirmed == 1
+    assert (state.bonded_stakes.lookup(v1) ?? 0) == 2000000
+
+    // Epoch 12: v2 submits ValidatorEvidence against v1 -> v1's 2_000_000 bond is slashed & retired
+    ledger.credit(v2, 100000)
+    state.total_supply += 100000
+    state.emission_remaining -= 100000
+    let ev_tx = ee_make_tx(v2, v1, "0", 1, "20000", .ValidatorEvidence, s_v2)
+    let cfg12 = ee_make_cfg(v2, v1, v2, v3, true, 10000, [])
+    let sum12 = epoch_exec_run(mut ledger, mut state, cfg12, [ev_tx]) catch {
+        EpochExecError { .. } => { assert false; return }
+    }
+    assert sum12.tx_confirmed == 1
+    assert sum12.coins_burned == 2000000
+    assert (state.bonded_stakes.lookup(v1) ?? 0) == 0
+    assert state.slashed_validators.contains(v1)
+    assert (state.total_supply + state.emission_remaining + state.supply_retired) == EPOCH_EXEC_MAX_SUPPLY
+}

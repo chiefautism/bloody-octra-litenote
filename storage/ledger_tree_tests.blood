@@ -1,0 +1,68 @@
+// Tests for LedgerTree loading from ledger.dat records, CRUD operations, and 64-byte BLAKE2b-512 roots.
+
+test "ledger_tree set, get, remove, and deterministic 64-byte BLAKE2b-512 root" {
+    let t1 = ledger_tree_new()
+    ledger_tree_set(mut t1, ["accounts", "octAlice", "data"], std.bytes.of_str("{\"balance\":\"1000\"}"))
+    ledger_tree_set(mut t1, ["accounts", "octBob", "data"], std.bytes.of_str("{\"balance\":\"2000\"}"))
+
+    assert ledger_tree_get(t1, ["accounts", "octAlice", "data"]).is_some()
+    assert ledger_tree_get(t1, ["accounts", "octMissing", "data"]).is_none()
+
+    let root1 = ledger_tree_compute_root_hex(t1)
+    assert root1.len() == 128 // 64-byte BLAKE2b-512 hex
+
+    // Insertion order invariance: inserting in reverse order yields identical 128-hex root
+    let t2 = ledger_tree_new()
+    ledger_tree_set(mut t2, ["accounts", "octBob", "data"], std.bytes.of_str("{\"balance\":\"2000\"}"))
+    ledger_tree_set(mut t2, ["accounts", "octAlice", "data"], std.bytes.of_str("{\"balance\":\"1000\"}"))
+    assert ledger_tree_compute_root_hex(t2) == root1
+
+    // Mutation changes root; removing and restoring returns original root
+    assert ledger_tree_remove(mut t1, ["accounts", "octBob", "data"])
+    let root_after_rm = ledger_tree_compute_root_hex(t1)
+    assert root_after_rm != root1
+    ledger_tree_set(mut t1, ["accounts", "octBob", "data"], std.bytes.of_str("{\"balance\":\"2000\"}"))
+    assert ledger_tree_compute_root_hex(t1) == root1
+}
+
+test "ledger_tree_load_from_records replays ledger.dat Full64 and Refs images" {
+    let recs: Vec<LedgerDatRecord> = [
+        .Node(["accounts"]),
+        .Node(["accounts", "octAlice"]),
+        .Value {
+            path: ["accounts", "octAlice", "data"]
+            value: std.bytes.of_str("{\"balance\":\"1000\",\"nonce\":0,\"public_key\":null,\"encrypted_balance\":null,\"decrypt_allowance\":\"0\"}")
+        },
+        .Ref {
+            path: ["accounts", "octAlias", "data"]
+            ref_kind: 2u8
+            id: 3
+            hash: "0000"
+        },
+    ]
+    let tree = ledger_tree_load_from_records(recs)?
+    let alice = ledger_tree_get(tree, ["accounts", "octAlice", "data"])
+    let alias = ledger_tree_get(tree, ["accounts", "octAlias", "data"])
+    assert alice.is_some()
+    assert alice == alias
+    assert ledger_tree_compute_root_hex(tree).len() == 128
+}
+
+test "ledger_tree loads live mainnet ledger.dat chunk 0 records and decodes AccountPack" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("/tmp/mainnet_snap_probe/ledger.dat.chunk0")? {
+            let raw = std.sys.Fs.read("/tmp/mainnet_snap_probe/ledger.dat.chunk0")?
+            let (_, recs, _) = ledger_dat_scan_prefix(raw.view_of(), 20)?
+            let tree = ledger_tree_load_from_records(recs)?
+            let .Some(acc_bytes) = ledger_tree_get(tree, ["accounts", "oct11111111111111111111111111111111111111111111", "data"]) else {
+                assert false
+                return
+            }
+            let acc_json = std.text.from_utf8_slice(acc_bytes.view_of())?
+            let acc_data = account_pack_decode_data(acc_json)?
+            let acc = account_pack_restore(acc_data, .None, Map.new())?
+            assert acc.balance == "2000"
+            assert ledger_tree_compute_root_hex(tree).len() == 128
+        }
+    }
+}

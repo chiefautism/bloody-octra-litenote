@@ -1,0 +1,79 @@
+// Tests for Octra mainnet Account_pack and Gear-hash Blob_chunk encoder/decoder.
+
+test "account_pack plain account (no encrypted_balance) and early schema decode" {
+    let acc = AccountPackAccount {
+        balance: "1000000"
+        nonce: 7
+        public_key: .Some("pk_b64")
+        encrypted_balance: .None
+        decrypt_allowance: "500"
+    }
+    let img = account_pack_encode_image(acc)
+    assert img.meta.is_none()
+    assert img.parts.len() == 0
+
+    let decoded = account_pack_decode_data(img.data)?
+    let restored = account_pack_restore(decoded, .None, Map.new())?
+    assert restored == acc
+
+    // Early format without decrypt_allowance defaults to "0"
+    let early_raw = "{\"balance\":\"42\",\"nonce\":1,\"public_key\":null,\"encrypted_balance\":null}"
+    let early_dec = account_pack_decode_data(early_raw)?
+    let early_acc = account_pack_restore(early_dec, .None, Map.new())?
+    assert early_acc.balance == "42"
+    assert early_acc.decrypt_allowance == "0"
+}
+
+test "account_pack hfhe_v1 encrypted balance multi-chunk Gear split and restore" {
+    // Build a 10,000-byte binary FHE payload (> 4096 min_size so Gear chunking exercises multi-chunk or boundary logic)
+    let raw: Vec<u8> = Vec.with_capacity(10000)
+    for i in 0..10000 {
+        raw.push(((i * 37 + 13) & 0xff).to_u8())
+    }
+    let hfhe_str = "$ACCOUNT_PACK_HFHE_PREFIX${std.enc.base64_str(raw.view_of(), .Standard)}"
+    let acc = AccountPackAccount {
+        balance: "9999999"
+        nonce: 42
+        public_key: .Some("pub_key_hex")
+        encrypted_balance: .Some(hfhe_str.clone())
+        decrypt_allowance: "100"
+    }
+
+    let img = account_pack_encode_image(acc)
+    assert img.meta.is_some()
+    assert img.id.is_some()
+    assert img.parts.len() >= 1
+
+    let parts_map: Map<str, Vec<u8>> = Map.new()
+    for i in 0..img.parts.len() {
+        parts_map.insert(img.parts[i].id.clone(), img.parts[i].raw.slice(0, img.parts[i].raw.len()))
+    }
+
+    let decoded = account_pack_decode_data(img.data)?
+    let restored = account_pack_restore(decoded, img.meta, parts_map)?
+    assert restored == acc
+    assert restored.encrypted_balance == .Some(hfhe_str)
+}
+
+test "account_pack rejects tampered part bytes and mismatched cipher_id" {
+    let acc = AccountPackAccount {
+        balance: "100"
+        nonce: 1
+        public_key: .None
+        encrypted_balance: .Some("plain_cipher_text_payload")
+        decrypt_allowance: "0"
+    }
+    let img = account_pack_encode_image(acc)
+    assert img.parts.len() == 1
+
+    // Tamper part bytes
+    let bad_map: Map<str, Vec<u8>> = Map.new()
+    bad_map.insert(img.parts[0].id.clone(), std.bytes.of_str("corrupted_bytes"))
+
+    let decoded = account_pack_decode_data(img.data)?
+    let ok = try {
+        let _ = account_pack_restore(decoded, img.meta, bad_map)?
+        true
+    } catch { AccountPackError { .. } => false }
+    assert !ok
+}

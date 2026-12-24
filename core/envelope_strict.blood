@@ -1,0 +1,827 @@
+// Strict Octra mainnet transaction envelope/signature validation and ValidatorBond builder/verifier.
+// Mirrors lite_node_mainnet/lib/core/{tx_envelope.ml, tx_signature.ml, tx_payload.ml,
+// validator_entry.ml, validator_intent.ml, validator_registry.ml, bond_pace.ml}.
+
+pub const STRICT_NETWORK_NUMBER_CHARS: u64 = 1024
+pub const STRICT_MAX_NONCE: u64 = 9007199254740991
+pub const STRICT_DEFAULT_TIMESTAMP_SKEW_SECS: f64 = 300.0
+pub const STRICT_MAX_MULTI_EXEC_TARGETS: u64 = 8
+pub const STRICT_DEFAULT_MAX_OU: u64 = 100000000000
+
+@derive(Copy, Eq, Show)
+pub enum StrictComputeMode {
+    Prior
+    Active
+}
+
+pub enum StrictSignMode {
+    Network(str)
+    Scoped(str, str)
+}
+
+@derive(Copy, Eq, Show)
+pub struct StrictPayloadLimits {
+    pub encrypted_data_len: u64
+    pub message_len: u64
+    pub message_zkp_len: u64
+    pub message_validator_len: u64
+    pub message_program_len: u64
+    pub circle_asset_message_len: u64
+    pub circle_asset_max_encrypted_data_len: u64
+}
+
+pub fn strict_standard_payload_limits() -> StrictPayloadLimits {
+    StrictPayloadLimits {
+        encrypted_data_len: 50000000
+        message_len: 256
+        message_zkp_len: 50000
+        message_validator_len: 16384
+        message_program_len: 10000000
+        circle_asset_message_len: 4096
+        circle_asset_max_encrypted_data_len: 16777216
+    }
+}
+
+pub struct StrictEnvelopePolicy {
+    pub chain_id: str
+    pub sign_mode: StrictSignMode
+    pub compute_mode: StrictComputeMode
+    pub settle_mode: StrictComputeMode
+    pub now_timestamp: f64
+    pub max_timestamp_skew_secs: f64
+    pub min_ou: u64
+    pub max_ou: u64
+    pub limits: StrictPayloadLimits
+}
+
+pub fn strict_mainnet_policy(chain_id: str) -> StrictEnvelopePolicy {
+    StrictEnvelopePolicy {
+        chain_id: chain_id.clone()
+        sign_mode: .Network(chain_id.clone())
+        compute_mode: .Active
+        settle_mode: .Active
+        now_timestamp: 0.0
+        max_timestamp_skew_secs: STRICT_DEFAULT_TIMESTAMP_SKEW_SECS
+        min_ou: 0
+        max_ou: STRICT_DEFAULT_MAX_OU
+        limits: strict_standard_payload_limits()
+    }
+}
+
+// Ed25519 subgroup order l = 2^252 + 27742317777372353535851937790883648493 (little-endian).
+priv fn ed25519_scalar_order_le() -> [u8; 32] {
+    [
+        0xedu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+        0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+    ]
+}
+
+// Returns true iff 32-byte little-endian scalar s satisfies s < l.
+pub fn strict_is_canonical_ed25519_scalar(scalar_le: [u8]) -> bool {
+    if scalar_le.len() != 32 {
+        return false
+    }
+    let order = ed25519_scalar_order_le()
+    for step in 0..32u64 {
+        let i = 31u64 - step
+        if scalar_le[i] < order[i] {
+            return true
+        }
+        if scalar_le[i] > order[i] {
+            return false
+        }
+    }
+    false
+}
+
+// Returns true iff 64-byte Ed25519 signature has canonical scalar S < l in bytes 32..64.
+pub fn strict_is_canonical_ed25519_sig(sig: [u8]) -> bool {
+    if sig.len() != 64 {
+        return false
+    }
+    let s: Vec<u8> = Vec.with_capacity(32)
+    for i in 32..64u64 {
+        s.push(sig[i])
+    }
+    strict_is_canonical_ed25519_scalar(s.view_of())
+}
+
+// Strict canonical Base64 decoder rejecting whitespace, invalid length, and non-zero padding bits.
+pub fn strict_decode_canonical_base64(text: str, expected_len: u64, field: str) -> Vec<u8> fails { TxError } {
+    if expected_len > 0 {
+        let max_encoded = ((expected_len + 2) / 3) * 4
+        if text.len() > max_encoded {
+            fail TxError { code: "tx_too_large", msg: "$field encoding is too long" }
+        }
+        if text.len() != max_encoded {
+            fail TxError { code: "invalid_signature", msg: "$field encoding is invalid" }
+        }
+    } else if text.len() % 4 != 0 {
+        fail TxError { code: "invalid_signature", msg: "$field encoding is invalid" }
+    }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(text).view_of(), .Standard) catch {
+        std.Malformed { .. } => fail TxError { code: "invalid_signature", msg: "$field encoding is invalid" }
+    }
+    if expected_len > 0 && raw.len() != expected_len {
+        fail TxError { code: "invalid_signature", msg: "$field encoding is invalid" }
+    }
+    let canonical = std.enc.base64_str(raw.view_of(), .Standard)
+    if canonical != text {
+        fail TxError { code: "invalid_signature", msg: "$field encoding is not normalized" }
+    }
+    raw
+}
+
+priv fn strict_is_circle_noncall(op: OpType) -> bool {
+    match op {
+        .CircleDeploy | .CircleProgramUpdate | .CircleAssetPut | .CircleAssetPutEncrypted
+        | .CircleSealedSlotPut | .CircleSlotPolicyPut | .CircleStateDescriptorPut
+        | .CircleBalanceCellPut | .CircleRegisterCellPut | .CircleTransportPolicyPut
+        | .CircleHfhePolicyPut | .CircleKeyPolicyPut | .CircleKeyGrant | .CircleKeyExtend
+        | .CircleKeyRevoke | .CircleKeyErase | .CircleOutboxOpen | .CircleRelayClaim
+        | .CircleRelayCancel | .CircleIngressCommit => true
+        _ => false
+    }
+}
+
+pub fn strict_op_purpose(op: OpType) -> Option<str> {
+    match op {
+        .LegacyDeploy | .ProgramDeploy | .LegacyCall | .ProgramExec | .MultiExec | .LegacyUpgrade => .Some("program")
+        .CircleCall => .Some("circle")
+        .StealthOp => .Some("stealth")
+        .ClaimOp => .Some("claim")
+        _ => if strict_is_circle_noncall(op) { .Some("circle") } else { .None }
+    }
+}
+
+priv fn push_oce1_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_be(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn oce1_frame_strs(fields: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    for i in 0..fields.len() {
+        push_oce1_str(mut out, fields[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Network-domain OCE1 signing bytes matching tx_signature.ml `Tx_signature.bytes`.
+pub fn strict_tx_sign_bytes(mode: StrictSignMode, tx: Transaction) -> Vec<u8> fails { TxError } {
+    let body = serialize_for_signing(tx)?
+    let purpose = strict_op_purpose(tx.op_type)
+    match mode {
+        .Network(chain) => {
+            if chain.is_empty() {
+                fail TxError { code: "invalid_signing_domain", msg: "chain_id must not be empty" }
+            }
+            match purpose {
+                .None => {
+                    let fields: Vec<str> = ["octra:transaction:network", chain.clone(), move body]
+                    oce1_frame_strs(fields)
+                }
+                .Some(name) => {
+                    let fields: Vec<str> = ["octra:transaction:$name", chain.clone(), chain.clone(), move body]
+                    oce1_frame_strs(fields)
+                }
+            }
+        }
+        .Scoped(chain, domain) => {
+            if chain.is_empty() || domain.is_empty() || chain == domain {
+                fail TxError { code: "invalid_signing_domain", msg: "scoped signing domain is invalid" }
+            }
+            let label = match purpose {
+                .None => "octra:transaction:scope"
+                .Some(name) => "octra:transaction:$name"
+            }
+            let fields: Vec<str> = [move label, chain.clone(), domain.clone(), move body]
+            oce1_frame_strs(fields)
+        }
+    }
+}
+
+pub fn strict_sign_tx(mode: StrictSignMode, tx: Transaction, seed: [u8; 32]) -> Transaction fails { TxError } {
+    let msg = strict_tx_sign_bytes(mode, tx)?
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+    let sig_v: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64u64 {
+        sig_v.push(sig[i])
+    }
+    let sig_b64 = std.enc.base64_str(sig_v.view_of(), .Standard)
+    let pk_b64 = pubkey_b64_from_seed(seed)
+    Transaction {
+        from: tx.from.clone()
+        to_: tx.to_.clone()
+        amount: tx.amount.clone()
+        nonce: tx.nonce
+        ou: tx.ou.clone()
+        timestamp_json: tx.timestamp_json.clone()
+        signature: sig_b64
+        public_key: .Some(pk_b64)
+        message: match tx.message { .Some(m) => .Some(m.clone()), .None => .None }
+        op_type: tx.op_type
+        encrypted_data: match tx.encrypted_data { .Some(e) => .Some(e.clone()), .None => .None }
+    }
+}
+
+pub fn strict_verify_tx_sig(mode: StrictSignMode, tx: Transaction, pub_b64: str) -> bool {
+    let pk_vec = strict_decode_canonical_base64(pub_b64, 32, "public key") catch {
+        TxError { .. } => return false
+    }
+    let sig_vec = strict_decode_canonical_base64(tx.signature, 64, "signature") catch {
+        TxError { .. } => return false
+    }
+    if !strict_is_canonical_ed25519_sig(sig_vec.view_of()) {
+        return false
+    }
+    let msg = strict_tx_sign_bytes(mode, tx) catch {
+        TxError { .. } => return false
+    }
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        pk[i] = pk_vec[i]
+    }
+    match std.crypto.ed25519_verify_bytes(pk, msg.view_of(), sig_vec.view_of()) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn strict_message_limit(limits: StrictPayloadLimits, op: OpType) -> u64 {
+    match op {
+        .ComputeFund => 8192
+        .ComputeReturn => 64
+        .ComputeSettle => 65536
+        .RecryptOp | .ClaimOp => limits.message_zkp_len
+        .CircleAssetPut | .CircleAssetPutEncrypted | .CircleSealedSlotPut => limits.circle_asset_message_len
+        .LegacyCall | .ProgramExec | .MultiExec | .CircleCall
+        | .CircleSlotPolicyPut | .CircleStateDescriptorPut
+        | .CircleBalanceCellPut | .CircleRegisterCellPut
+        | .CircleTransportPolicyPut | .CircleHfhePolicyPut | .CircleKeyPolicyPut
+        | .CircleKeyGrant | .CircleKeyExtend | .CircleKeyRevoke | .CircleKeyErase
+        | .CircleOutboxOpen | .CircleRelayClaim | .CircleRelayCancel | .CircleIngressCommit
+        | .LegacyDeploy | .ProgramDeploy | .CircleDeploy | .CircleProgramUpdate => limits.message_program_len
+        .ValidatorSetUpdate | .ValidatorReady | .ValidatorBond | .ValidatorEvidence => limits.message_validator_len
+        _ => limits.message_len
+    }
+}
+
+pub fn strict_encrypted_data_limit(limits: StrictPayloadLimits, op: OpType) -> u64 {
+    match op {
+        .CircleAssetPut | .CircleAssetPutEncrypted | .CircleSealedSlotPut
+        | .CircleBalanceCellPut | .CircleRegisterCellPut => limits.circle_asset_max_encrypted_data_len
+        _ => limits.encrypted_data_len
+    }
+}
+
+pub fn strict_check_compute_op(
+    compute: StrictComputeMode,
+    settle: StrictComputeMode,
+    op: OpType,
+) fails { TxError } {
+    match op {
+        .ComputeFund | .ComputeReturn => {
+            if compute == .Prior {
+                fail TxError { code: "compute_inactive", msg: "compute transfers not active" }
+            }
+        }
+        .ComputeSettle => {
+            if compute == .Prior {
+                fail TxError { code: "compute_inactive", msg: "compute transfers not active" }
+            }
+            if settle == .Prior {
+                fail TxError { code: "compute_settle_inactive", msg: "compute settlement not active" }
+            }
+        }
+        _ => {}
+    }
+}
+
+// Extracts `"to":"..."` target addresses from MultiExec JSON message (matching tx_envelope.ml `batch_targets`).
+pub fn strict_extract_batch_targets(tx: Transaction) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = match tx.message {
+        .Some(m) => m
+        .None => return out
+    }
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let found = raw.find_from("\"to\"", pos) catch {
+            NotFound { .. } => break
+        }
+        let colon = raw.find_from(":", found + 4) catch {
+            NotFound { .. } => break
+        }
+        let q1 = raw.find_from("\"", colon + 1) catch {
+            NotFound { .. } => break
+        }
+        let q2 = raw.find_from("\"", q1 + 1) catch {
+            NotFound { .. } => break
+        }
+        out.push(raw[q1 + 1..q2].clone())
+        pos = q2 + 1
+    }
+    out
+}
+
+// Strict envelope normalization & check matching tx_envelope.ml `normalize` + `check`.
+pub fn strict_normalize_envelope(tx: Transaction) fails { TxError } {
+    let pk_b64 = match tx.public_key {
+        .None => fail TxError { code: "invalid_signature", msg: "sender public key is missing" }
+        .Some(k) => k
+    }
+    if pk_b64.len() > 44 {
+        fail TxError { code: "tx_too_large", msg: "public key encoding is too long" }
+    }
+    let pk_raw = strict_decode_canonical_base64(pk_b64, 32, "public key")?
+    if !verify_address_pubkey(tx.from, pk_b64) {
+        fail TxError { code: "invalid_address", msg: "sender public key does not match address" }
+    }
+    let _ = pk_raw
+    let sig_raw = strict_decode_canonical_base64(tx.signature, 64, "signature")?
+    if !strict_is_canonical_ed25519_sig(sig_raw.view_of()) {
+        fail TxError { code: "invalid_signature", msg: "signature scalar is out of range" }
+    }
+}
+
+pub fn strict_check_unique_nonces(txs: [Transaction]) fails { TxError } {
+    let seen: Set<str> = Set.new()
+    for i in 0..txs.len() {
+        let key = "${txs[i].from}:${txs[i].nonce}"
+        if !seen.insert(move key) {
+            fail TxError { code: "duplicate_nonce", msg: "duplicate sender nonce" }
+        }
+    }
+}
+
+pub fn strict_validate_envelope(policy: StrictEnvelopePolicy, tx: Transaction) fails { TxError } {
+    if !is_valid_address(tx.from) {
+        fail TxError { code: "invalid_address", msg: "invalid sender address" }
+    }
+    if !is_valid_address(tx.to_) {
+        fail TxError { code: "invalid_address", msg: "invalid recipient address" }
+    }
+    if tx.amount.len() == 0 || tx.amount.len() > STRICT_NETWORK_NUMBER_CHARS {
+        fail TxError { code: "invalid_amount", msg: "amount length out of range" }
+    }
+    if tx.ou.len() == 0 || tx.ou.len() > STRICT_NETWORK_NUMBER_CHARS {
+        fail TxError { code: "invalid_ou", msg: "ou length out of range" }
+    }
+    let _ = normalize_decimal(tx.amount)?
+    let ou_norm = normalize_decimal(tx.ou)?
+    let ou_val = std.num.parse_u64(ou_norm) catch {
+        std.Malformed { .. } => fail TxError { code: "invalid_ou", msg: "invalid ou decimal" }
+        std.Overflow { .. } => fail TxError { code: "invalid_ou", msg: "ou exceeds u64" }
+    }
+    let required_ou = if policy.min_ou > ou_cost(tx) { policy.min_ou } else { ou_cost(tx) }
+    if ou_val < required_ou {
+        fail TxError { code: "ou_too_low", msg: "ou below minimum required fee" }
+    }
+    if ou_val > policy.max_ou {
+        fail TxError { code: "ou_too_high", msg: "ou exceeds maximum allowed fee" }
+    }
+    if tx.nonce == 0 || tx.nonce > STRICT_MAX_NONCE {
+        fail TxError { code: "invalid_nonce", msg: "nonce out of bounds" }
+    }
+    let ts = std.num.parse_f64(tx.timestamp_json) catch {
+        std.Malformed { .. } => fail TxError { code: "invalid_timestamp", msg: "timestamp is not a valid float" }
+    }
+    if ts != ts {
+        fail TxError { code: "invalid_timestamp", msg: "timestamp is NaN" }
+    }
+    if policy.now_timestamp > 0.0 {
+        let diff = if ts >= policy.now_timestamp { ts - policy.now_timestamp } else { policy.now_timestamp - ts }
+        if diff > policy.max_timestamp_skew_secs {
+            fail TxError { code: "timestamp_skew", msg: "transaction timestamp outside allowed skew window" }
+        }
+    }
+    let msg_limit = strict_message_limit(policy.limits, tx.op_type)
+    if tx.message is .Some(m) {
+        if m.len() > msg_limit {
+            fail TxError { code: "tx_too_large", msg: "message exceeds size limit" }
+        }
+    }
+    let enc_limit = strict_encrypted_data_limit(policy.limits, tx.op_type)
+    if tx.encrypted_data is .Some(e) {
+        if e.len() > enc_limit {
+            fail TxError { code: "tx_too_large", msg: "encrypted_data exceeds size limit" }
+        }
+    }
+    strict_check_compute_op(policy.compute_mode, policy.settle_mode, tx.op_type)?
+    if tx.op_type == .MultiExec {
+        let targets = strict_extract_batch_targets(tx)
+        if targets.len() > STRICT_MAX_MULTI_EXEC_TARGETS {
+            fail TxError { code: "batch_too_large", msg: "multi_exec target count exceeds limit" }
+        }
+        for i in 0..targets.len() {
+            if !is_valid_address(targets[i]) {
+                fail TxError { code: "invalid_batch_target", msg: "invalid address in multi_exec target" }
+            }
+        }
+    }
+    strict_normalize_envelope(tx)?
+    let pk_b64 = match tx.public_key {
+        .Some(k) => k
+        .None => fail TxError { code: "invalid_signature", msg: "sender public key is missing" }
+    }
+    if !strict_verify_tx_sig(policy.sign_mode, tx, pk_b64) {
+        fail TxError { code: "invalid_signature", msg: "transaction network signature is invalid" }
+    }
+}
+
+// ============================================================================
+// ValidatorBond / ValidatorExit / ValidatorWithdraw builder, verifier & pacing
+// ============================================================================
+
+// Exact mainnet escrow address from validator_registry.ml:
+// SHA256("octra:validator_bond:escrow") -> address_from_pubkey_bytes.
+pub fn validator_bond_escrow_address() -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str("octra:validator_bond:escrow").view_of())
+    address_from_pubkey_bytes(digest)
+}
+
+priv fn push_len_prefixed(mut out: std.bytes.Bytes, value: [u8]) {
+    out.push_u64(value.len())
+    out.push_byte(':')
+    out.push_bytes(value)
+}
+
+priv fn push_len_prefixed_str(mut out: std.bytes.Bytes, value: str) {
+    out.push_u64(value.len())
+    out.push_byte(':')
+    out.push_str(value)
+}
+
+// Exact bond proof signing preimage matching validator_registry.ml `bond_message`.
+pub struct ValidatorBondProofInput {
+    pub chain_id: str
+    pub address: str
+    pub amount: str
+    pub nonce: u64
+}
+
+pub fn validator_bond_proof_message(input: ValidatorBondProofInput, pubkey_raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(192)
+    push_len_prefixed_str(mut out, "octra:validator_bond")
+    push_len_prefixed_str(mut out, input.chain_id)
+    push_len_prefixed_str(mut out, input.address)
+    push_len_prefixed_str(mut out, input.amount)
+    push_len_prefixed_str(mut out, "${input.nonce}")
+    push_len_prefixed(mut out, pubkey_raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ValidatorBondPayload {
+    pub consensus_pubkey: str
+    pub proof: str
+}
+
+pub fn validator_bond_payload_json(input: ValidatorBondProofInput, seed: [u8; 32]) -> str {
+    let pk = std.crypto.ed25519_public(seed)
+    let pk_vec: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32u64 {
+        pk_vec.push(pk[i])
+    }
+    let pub_b64 = std.enc.base64_str(pk_vec.view_of(), .Standard)
+    let msg = validator_bond_proof_message(input, pk_vec.view_of())
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+    let sig_vec: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64u64 {
+        sig_vec.push(sig[i])
+    }
+    let proof_b64 = std.enc.base64_str(sig_vec.view_of(), .Standard)
+    let payload = ValidatorBondPayload {
+        consensus_pubkey: pub_b64
+        proof: proof_b64
+    }
+    std.json.encode(payload)
+}
+
+pub fn validator_bond_verify_payload(
+    input: ValidatorBondProofInput,
+    expected_pub_b64: str,
+    message_json: str,
+) fails { TxError } {
+    let payload = std.json.decode<ValidatorBondPayload>(message_json) catch {
+        std.json.Bad { .. } => fail TxError { code: "invalid_bond_payload", msg: "malformed validator bond payload json" }
+    }
+    let pk_vec = strict_decode_canonical_base64(payload.consensus_pubkey, 32, "consensus_pubkey")?
+    if payload.consensus_pubkey != expected_pub_b64 {
+        fail TxError { code: "invalid_bond_pubkey", msg: "bond consensus_pubkey differs from sender key" }
+    }
+    let sig_vec = strict_decode_canonical_base64(payload.proof, 64, "bond proof")?
+    if !strict_is_canonical_ed25519_sig(sig_vec.view_of()) {
+        fail TxError { code: "invalid_bond_proof", msg: "bond proof scalar is out of range" }
+    }
+    let msg = validator_bond_proof_message(input, pk_vec.view_of())
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        pk[i] = pk_vec[i]
+    }
+    match std.crypto.ed25519_verify_bytes(pk, msg.view_of(), sig_vec.view_of()) {
+        .Valid => {}
+        .Invalid => fail TxError { code: "invalid_bond_proof", msg: "invalid validator bond proof" }
+    }
+}
+
+pub struct ValidatorBondRequest {
+    pub chain_id: str
+    pub sign_mode: StrictSignMode
+    pub amount: u64
+    pub min_bond: u64
+    pub nonce: u64
+    pub ou: u64
+    pub timestamp_json: str
+}
+
+pub fn validator_bond_build_tx(req: ValidatorBondRequest, seed: [u8; 32]) -> Transaction fails { TxError } {
+    if req.chain_id.is_empty() {
+        fail TxError { code: "invalid_chain_id", msg: "chain_id must not be empty" }
+    }
+    if req.min_bond == 0 {
+        fail TxError { code: "invalid_min_bond", msg: "validator minimum bond must be positive" }
+    }
+    if req.amount < req.min_bond {
+        fail TxError { code: "bond_below_minimum", msg: "validator bond is below minimum bond" }
+    }
+    if req.nonce == 0 || req.nonce > STRICT_MAX_NONCE {
+        fail TxError { code: "invalid_nonce", msg: "nonce out of bounds" }
+    }
+    let from = address_from_seed(seed)
+    let to_ = validator_bond_escrow_address()
+    let amount_str = "${req.amount}"
+    let payload = validator_bond_payload_json(
+        ValidatorBondProofInput {
+            chain_id: req.chain_id.clone()
+            address: from.clone()
+            amount: amount_str.clone()
+            nonce: req.nonce
+        },
+        seed,
+    )
+    let ou_val = if req.ou == 0 { 1000 } else { req.ou }
+    let draft = Transaction {
+        from
+        to_
+        amount: amount_str
+        nonce: req.nonce
+        ou: "$ou_val"
+        timestamp_json: req.timestamp_json.clone()
+        signature: ""
+        public_key: .Some(pubkey_b64_from_seed(seed))
+        message: .Some(payload)
+        op_type: .ValidatorBond
+        encrypted_data: .None
+    }
+    strict_sign_tx(req.sign_mode, draft, seed)?
+}
+
+pub struct ValidatorControlRequest {
+    pub sign_mode: StrictSignMode
+    pub nonce: u64
+    pub ou: u64
+    pub timestamp_json: str
+    pub message: Option<str>
+}
+
+pub fn validator_bond_build_exit_tx(req: ValidatorControlRequest, seed: [u8; 32]) -> Transaction fails { TxError } {
+    if req.nonce == 0 || req.nonce > STRICT_MAX_NONCE {
+        fail TxError { code: "invalid_nonce", msg: "nonce out of bounds" }
+    }
+    let from = address_from_seed(seed)
+    let ou_val = if req.ou == 0 { 1000 } else { req.ou }
+    let draft = Transaction {
+        from: from.clone()
+        to_: from
+        amount: "0"
+        nonce: req.nonce
+        ou: "$ou_val"
+        timestamp_json: req.timestamp_json.clone()
+        signature: ""
+        public_key: .Some(pubkey_b64_from_seed(seed))
+        message: match req.message { .Some(m) => .Some(m.clone()), .None => .None }
+        op_type: .ValidatorExit
+        encrypted_data: .None
+    }
+    strict_sign_tx(req.sign_mode, draft, seed)?
+}
+
+pub fn validator_bond_build_withdraw_tx(req: ValidatorControlRequest, seed: [u8; 32]) -> Transaction fails { TxError } {
+    if req.nonce == 0 || req.nonce > STRICT_MAX_NONCE {
+        fail TxError { code: "invalid_nonce", msg: "nonce out of bounds" }
+    }
+    let from = address_from_seed(seed)
+    let ou_val = if req.ou == 0 { 1000 } else { req.ou }
+    let draft = Transaction {
+        from: from.clone()
+        to_: from
+        amount: "0"
+        nonce: req.nonce
+        ou: "$ou_val"
+        timestamp_json: req.timestamp_json.clone()
+        signature: ""
+        public_key: .Some(pubkey_b64_from_seed(seed))
+        message: match req.message { .Some(m) => .Some(m.clone()), .None => .None }
+        op_type: .ValidatorWithdraw
+        encrypted_data: .None
+    }
+    strict_sign_tx(req.sign_mode, draft, seed)?
+}
+
+pub fn validator_bond_verify_tx(
+    policy: StrictEnvelopePolicy,
+    tx: Transaction,
+    min_bond: u64,
+) fails { TxError } {
+    if tx.op_type != .ValidatorBond {
+        fail TxError { code: "invalid_op_type", msg: "expected validator_bond transaction" }
+    }
+    if tx.to_ != validator_bond_escrow_address() {
+        fail TxError { code: "invalid_escrow", msg: "validator_bond recipient must be escrow address" }
+    }
+    let amt_norm = normalize_decimal(tx.amount)?
+    let amt = std.num.parse_u64(amt_norm) catch {
+        std.Malformed { .. } => fail TxError { code: "invalid_amount", msg: "invalid bond amount" }
+        std.Overflow { .. } => fail TxError { code: "invalid_amount", msg: "bond amount overflow" }
+    }
+    if amt < min_bond {
+        fail TxError { code: "bond_below_minimum", msg: "validator bond is below minimum bond" }
+    }
+    strict_validate_envelope(policy, tx)?
+    let pk_b64 = match tx.public_key {
+        .Some(k) => k
+        .None => fail TxError { code: "invalid_signature", msg: "bond public key is missing" }
+    }
+    let msg_json = match tx.message {
+        .Some(m) => m
+        .None => fail TxError { code: "invalid_bond_payload", msg: "validator_bond requires proof payload message" }
+    }
+    validator_bond_verify_payload(
+        ValidatorBondProofInput {
+            chain_id: policy.chain_id.clone()
+            address: tx.from.clone()
+            amount: amt_norm
+            nonce: tx.nonce
+        },
+        pk_b64,
+        msg_json,
+    )?
+}
+
+priv fn push_strict_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: true, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+// Canonical mainnet `/send-tx` / `octra_submit` JSON matching `Transaction.to_yojson` (numeric timestamp).
+pub fn validator_bond_tx_to_mainnet_json(tx: Transaction) -> str fails { TxError } {
+    let amount = normalize_decimal(tx.amount)?
+    let ou = normalize_decimal(tx.ou)?
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"from\":")
+    push_strict_json_str(mut out, tx.from)
+    out.push_str(",\"to_\":")
+    push_strict_json_str(mut out, tx.to_)
+    out.push_str(",\"amount\":")
+    push_strict_json_str(mut out, amount)
+    out.push_str(",\"nonce\":")
+    out.push_u64(tx.nonce)
+    out.push_str(",\"ou\":")
+    push_strict_json_str(mut out, ou)
+    out.push_str(",\"timestamp\":")
+    out.push_str(tx.timestamp_json)
+    out.push_str(",\"signature\":")
+    push_strict_json_str(mut out, tx.signature)
+    out.push_str(",\"op_type\":")
+    push_strict_json_str(mut out, op_type_to_str(tx.op_type))
+    if tx.public_key is .Some(pk) {
+        out.push_str(",\"public_key\":")
+        push_strict_json_str(mut out, pk)
+    }
+    if tx.message is .Some(m) {
+        out.push_str(",\"message\":")
+        push_strict_json_str(mut out, m)
+    }
+    if tx.encrypted_data is .Some(ed) {
+        out.push_str(",\"encrypted_data\":")
+        push_strict_json_str(mut out, ed)
+    }
+    out.push_byte('}')
+    out.to_str() catch {
+        std.Malformed { .. } => fail TxError { code: "malformed", msg: "utf8 encode failed" }
+    }
+}
+
+// Validator exit intent matching validator_intent.ml (`octra-validator-exit-intent`).
+pub struct ValidatorBondExitIdentity {
+    pub chain_id: str
+    pub address: str
+    pub pubkey: str
+    pub bonded_epoch: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ValidatorBondExitIntent {
+    pub standard: str
+    pub chain_id: str
+    pub address: str
+    pub pubkey: str
+    pub bonded_epoch: str
+    pub signature: str
+}
+
+pub fn validator_bond_exit_intent_message(identity: ValidatorBondExitIdentity) -> [u8; 32] {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("octra:validator_exit_intent")
+    out.push_byte(0u8)
+    push_oce1_str(mut out, identity.chain_id)
+    push_oce1_str(mut out, identity.address)
+    push_oce1_str(mut out, identity.pubkey)
+    out.push_u64_be(identity.bonded_epoch)
+    std.crypto.sha256(out.view_of())
+}
+
+pub fn validator_bond_create_exit_intent(
+    chain_id: str,
+    bonded_epoch: u64,
+    seed: [u8; 32],
+) -> ValidatorBondExitIntent fails { TxError } {
+    if chain_id.is_empty() || chain_id.len() > 128 {
+        fail TxError { code: "invalid_exit_intent", msg: "invalid chain_id for exit intent" }
+    }
+    let pub_b64 = pubkey_b64_from_seed(seed)
+    let addr = address_from_seed(seed)
+    let id = ValidatorBondExitIdentity {
+        chain_id: chain_id.clone()
+        address: addr.clone()
+        pubkey: pub_b64.clone()
+        bonded_epoch
+    }
+    let msg = validator_bond_exit_intent_message(id)
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+    let sig_vec: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64u64 {
+        sig_vec.push(sig[i])
+    }
+    ValidatorBondExitIntent {
+        standard: "octra-validator-exit-intent"
+        chain_id: chain_id.clone()
+        address: addr
+        pubkey: pub_b64
+        bonded_epoch: "$bonded_epoch"
+        signature: std.enc.base64_str(sig_vec.view_of(), .Standard)
+    }
+}
+
+pub fn validator_bond_verify_exit_intent(intent: ValidatorBondExitIntent) fails { TxError } {
+    if intent.standard != "octra-validator-exit-intent" {
+        fail TxError { code: "invalid_exit_intent", msg: "invalid validator exit intent standard" }
+    }
+    if intent.chain_id.is_empty() || intent.chain_id.len() > 128 {
+        fail TxError { code: "invalid_exit_intent", msg: "invalid chain_id" }
+    }
+    let pk_vec = strict_decode_canonical_base64(intent.pubkey, 32, "pubkey")?
+    if !verify_address_pubkey(intent.address, intent.pubkey) {
+        fail TxError { code: "invalid_exit_intent", msg: "exit intent address does not match pubkey" }
+    }
+    let epoch = std.num.parse_u64(intent.bonded_epoch) catch {
+        std.Malformed { .. } => fail TxError { code: "invalid_exit_intent", msg: "invalid bonded_epoch" }
+        std.Overflow { .. } => fail TxError { code: "invalid_exit_intent", msg: "bonded_epoch overflow" }
+    }
+    if "$epoch" != intent.bonded_epoch {
+        fail TxError { code: "invalid_exit_intent", msg: "non-canonical bonded_epoch" }
+    }
+    let sig_vec = strict_decode_canonical_base64(intent.signature, 64, "signature")?
+    if !strict_is_canonical_ed25519_sig(sig_vec.view_of()) {
+        fail TxError { code: "invalid_exit_intent", msg: "exit intent signature scalar out of range" }
+    }
+    let msg = validator_bond_exit_intent_message(ValidatorBondExitIdentity {
+        chain_id: intent.chain_id.clone()
+        address: intent.address.clone()
+        pubkey: intent.pubkey.clone()
+        bonded_epoch: epoch
+    })
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        pk[i] = pk_vec[i]
+    }
+    match std.crypto.ed25519_verify_bytes(pk, msg, sig_vec.view_of()) {
+        .Valid => {}
+        .Invalid => fail TxError { code: "invalid_exit_intent", msg: "invalid validator exit intent signature" }
+    }
+}
+
+// Bond pacing budget and per-validator weight cap matching bond_pace.ml `portion`.
+// Returns (budget, per_validator_cap) where budget = (shared - 1) / 2 and cap = (shared + budget - 1) / 3.
+pub fn validator_bond_pace_budget(shared_weight: u64) -> (u64, u64) {
+    if shared_weight <= 1 {
+        return (0, 0)
+    }
+    let budget = (shared_weight - 1) / 2
+    let cap = (shared_weight + budget - 1) / 3
+    (budget, cap)
+}

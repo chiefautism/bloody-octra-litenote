@@ -1,0 +1,118 @@
+// Tests for OEPL v2 epochlog and OTXL v1 binary txlog readers & writers.
+
+priv fn sample_oepl_header(id: u64, root: str) -> OeplEpochHeader {
+    OeplEpochHeader {
+        id
+        state_root: root.clone()
+        prev_state_root: "0000000000000000000000000000000000000000000000000000000000000000"
+        parent_commit: "bd0c1b63128f6264591f0e07ec5db1412e18e4470682b59026746de92b5dedb2"
+        start_txid: "173310146"
+        tx_count: 12
+        finalized_by: "bft_quorum"
+        finalized_at: 1798152401.0
+        creator_addr: "oct8JSwfpKUkNVobTcMWegNTs8TnDGNRaUpB2H38YGtCrMq"
+        commit_round: 0
+        fees_total: "12000"
+        fees_burned: "6000"
+        coins_burned: "0"
+        base_reward: "1000000"
+        total_reward: "1006000"
+        proposer_reward: "200000"
+        validator_reward_each: "16000"
+        reward_recipients: [
+            OeplRewardRecipient {
+                address: "oct8JSwfpKUkNVobTcMWegNTs8TnDGNRaUpB2H38YGtCrMq"
+                role: "proposer"
+                amount: "200000"
+            },
+        ]
+    }
+}
+
+test "oepl v2 epochlog encode, MemFs persistence, and read roundtrip" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/chaindata")?
+        let h1 = sample_oepl_header(2876612, "d55efc431ee568bc55416dd613061dc2304d8b7a2e835ff98637aa5a6c7e3a7f")
+        let h2 = sample_oepl_header(2876613, "6de2c64e724e299579e1bbd04dca589e72ecadc19444f14996f79a2725f5eba8")
+        oepl_write_file("/chaindata/epochlog.dat", [move h1, move h2])?
+
+        let recs = oepl_read_file("/chaindata/epochlog.dat")?
+        assert recs.len() == 2
+        assert recs[0].offset == 16
+        assert recs[0].header.id == 2876612
+        assert recs[0].header.state_root == "d55efc431ee568bc55416dd613061dc2304d8b7a2e835ff98637aa5a6c7e3a7f"
+        assert recs[1].header.id == 2876613
+        assert recs[1].header.reward_recipients.len() == 1
+    }
+}
+
+test "oepl v2 rejects bad magic, bad version, and corrupted checksum" {
+    let raw = oepl_encode_log([sample_oepl_header(1, "aa")])
+    assert oepl_validate_header(raw.view_of())? == 2u16
+
+    // Corrupt magic
+    let bad_magic = raw.slice(0, raw.len())
+    bad_magic[0] = 88u8
+    let magic_ok = try {
+        let _ = oepl_read_records(bad_magic.view_of())?
+        true
+    } catch { OeplError { .. } => false }
+    assert !magic_ok
+
+    // Corrupt version
+    let bad_ver = raw.slice(0, raw.len())
+    bad_ver[4] = 9u8
+    let ver_ok = try {
+        let _ = oepl_read_records(bad_ver.view_of())?
+        true
+    } catch { OeplError { .. } => false }
+    assert !ver_ok
+
+    // Corrupt checksum (last byte)
+    let bad_chk = raw.slice(0, raw.len())
+    let last = bad_chk.len() - 1
+    bad_chk[last] = bad_chk[last] ^ 0xffu8
+    let chk_ok = try {
+        let _ = oepl_read_records(bad_chk.view_of())?
+        true
+    } catch { OeplError { .. } => false }
+    assert !chk_ok
+}
+
+test "otxl v1 binary txlog roundtrip, random access, and corruption detection" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/chaindata/txlog")?
+        txlog_bin_write_file("/chaindata/txlog/seg000000.dat", 0u32, [
+            (2876612u32, "{\"txid\":\"aaa\",\"amount\":\"100\"}"),
+            (2876613u32, "{\"txid\":\"bbb\",\"amount\":\"250\"}"),
+        ])?
+
+        let recs = txlog_bin_read_file("/chaindata/txlog/seg000000.dat", 0u32)?
+        assert recs.len() == 2
+        assert recs[0].segment == 0u32
+        assert recs[0].offset == 16
+        assert recs[0].epoch == 2876612u32
+        assert recs[1].epoch == 2876613u32
+
+        // Verify random-access read at exact offset/length
+        let raw = std.sys.Fs.read("/chaindata/txlog/seg000000.dat")?
+        let r1 = txlog_bin_read_at(raw.view_of(), 0u32, recs[1].offset, recs[1].length)?
+        assert r1 == recs[1]
+
+        // Reject wrong segment id
+        let seg_ok = try {
+            let _ = txlog_bin_read_records(raw.view_of(), 1u32)?
+            true
+        } catch { TxlogBinError { .. } => false }
+        assert !seg_ok
+
+        // Reject corrupted payload byte
+        let tampered = raw.slice(0, raw.len())
+        tampered[26] = tampered[26] ^ 0x01u8
+        let chk_ok = try {
+            let _ = txlog_bin_read_records(tampered.view_of(), 0u32)?
+            true
+        } catch { TxlogBinError { .. } => false }
+        assert !chk_ok
+    }
+}

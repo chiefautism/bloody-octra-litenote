@@ -1,0 +1,174 @@
+// Epoch_index_commitment (EIC) and folded_state_root matching
+// lite_node_mainnet/net/epoch_index_commitment.ml byte-for-byte.
+
+pub const EIC_TAG_EPOCH: str = "octra:eic:epoch:v1"
+pub const EIC_TAG_ROOT: str = "octra:eic:root:v1"
+pub const EIC_TAG_GENESIS: str = "octra:eic:genesis:v1"
+pub const EIC_TAG_STATE_ROOT: str = "octra:eic:state-root:v1"
+pub const EIC_TAG_STORAGE_ROOT: str = "octra:eic:storage-root-string:v1"
+
+pub struct EicError {
+    pub msg: str
+}
+
+pub struct EicItem {
+    pub txid: u64
+    pub hash: str
+}
+
+pub struct EicStep {
+    pub epoch_hash: str
+    pub epoch_index_root: str
+}
+
+priv fn eic_is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn eic_all_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        if !eic_is_hex_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eic_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn eic_put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64(s.len())
+    b.push_byte(':')
+    b.push_str(s)
+    b.push_byte('\n')
+}
+
+priv fn eic_put_u64(mut b: std.bytes.Bytes, n: u64) {
+    b.push_u64(n)
+    b.push_byte('\n')
+}
+
+priv fn eic_sha_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn eic_norm_hash(h: str) -> str fails { EicError } {
+    if h.len() != 64 || !eic_all_hex(h) {
+        fail EicError { msg: "epoch index commitment: invalid tx hash" }
+    }
+    eic_lower_ascii(h)
+}
+
+pub fn eic_storage_root_string(root: str) -> str fails { EicError } {
+    if root.len() >= 64 && eic_all_hex(root) {
+        return eic_lower_ascii(root[0..64].clone())
+    }
+    if root.len() > 0 {
+        let b = std.bytes.Bytes.with_capacity(root.len() + 64)
+        eic_put_str(mut b, EIC_TAG_STORAGE_ROOT)
+        eic_put_str(mut b, root)
+        return eic_sha_hex(b.view_of())
+    }
+    fail EicError { msg: "epoch index commitment: invalid root" }
+}
+
+pub fn eic_item(txid: u64, hash: str) -> EicItem fails { EicError } {
+    EicItem {
+        txid
+        hash: eic_norm_hash(hash)?
+    }
+}
+
+pub fn eic_items_from_hashes(start_txid: u64, hashes: Vec<str>) -> Vec<EicItem> fails { EicError } {
+    let out: Vec<EicItem> = Vec.with_capacity(hashes.len())
+    for i in 0..hashes.len() {
+        out.push(eic_item(start_txid + i, hashes[i])?)
+    }
+    out
+}
+
+pub fn eic_epoch_hash(epoch_id: u64, items: Vec<EicItem>) -> str fails { EicError } {
+    let sorted: Vec<EicItem> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        sorted.push(EicItem {
+            txid: items[i].txid
+            hash: eic_norm_hash(items[i].hash)?
+        })
+    }
+    sorted.sort_by { a, b =>
+        if a.txid < b.txid {
+            .Less
+        } else if a.txid > b.txid {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for i in 1..sorted.len() {
+        if sorted[i].txid == sorted[i - 1].txid {
+            fail EicError { msg: "epoch index commitment: duplicate txid" }
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(64 + sorted.len() * 96)
+    eic_put_str(mut b, EIC_TAG_EPOCH)
+    eic_put_u64(mut b, epoch_id)
+    eic_put_u64(mut b, sorted.len())
+    for i in 0..sorted.len() {
+        eic_put_u64(mut b, sorted[i].txid)
+        eic_put_str(mut b, sorted[i].hash)
+    }
+    eic_sha_hex(b.view_of())
+}
+
+pub fn eic_genesis_root() -> str {
+    eic_sha_hex(std.bytes.of_str(EIC_TAG_GENESIS).view_of())
+}
+
+pub fn eic_root_hash(prev: str, epoch_hash: str) -> str fails { EicError } {
+    let norm = eic_norm_hash(epoch_hash)?
+    let b = std.bytes.Bytes.with_capacity(160)
+    eic_put_str(mut b, EIC_TAG_ROOT)
+    eic_put_str(mut b, prev)
+    eic_put_str(mut b, norm)
+    eic_sha_hex(b.view_of())
+}
+
+pub fn eic_next_root(prev: str, epoch_id: u64, items: Vec<EicItem>) -> EicStep fails { EicError } {
+    let eh = eic_epoch_hash(epoch_id, items)?
+    let er = eic_root_hash(prev, eh)?
+    EicStep {
+        epoch_hash: eh
+        epoch_index_root: er
+    }
+}
+
+pub fn eic_next_root_from_hashes(
+    prev: str,
+    epoch_id: u64,
+    start_txid: u64,
+    hashes: Vec<str>,
+) -> EicStep fails { EicError } {
+    let items = eic_items_from_hashes(start_txid, hashes)?
+    eic_next_root(prev, epoch_id, items)?
+}
+
+pub fn eic_folded_state_root(ledger_state_root: str, epoch_index_root: str) -> str fails { EicError } {
+    let l = eic_storage_root_string(ledger_state_root)?
+    let e = eic_storage_root_string(epoch_index_root)?
+    let b = std.bytes.Bytes.with_capacity(160)
+    eic_put_str(mut b, EIC_TAG_STATE_ROOT)
+    eic_put_str(mut b, l)
+    eic_put_str(mut b, e)
+    eic_sha_hex(b.view_of())
+}

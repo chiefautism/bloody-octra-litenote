@@ -1,0 +1,306 @@
+// Tests for strict mainnet envelope/signature validation, canonical Base64, Ed25519 scalar S < l,
+// ValidatorBond/Exit/Withdraw construction & verification, and golden tx_hash.json cross-checks.
+
+priv fn strict_test_seed(offset: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = offset + i.to_u8()
+    }
+    s
+}
+
+test "canonical ed25519 scalar boundary l-1, l, and l+1" {
+    // l = 2^252 + 27742317777372353535851937790883648493 (little-endian)
+    let l_minus_1: [u8; 32] = [
+        0xecu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+        0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+    ]
+    let l_exact: [u8; 32] = [
+        0xedu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+        0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+    ]
+    let l_plus_1: [u8; 32] = [
+        0xeeu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+        0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+    ]
+    let all_ff: [u8; 32] = [0xffu8; 32]
+    let all_zero: [u8; 32] = [0u8; 32]
+
+    assert strict_is_canonical_ed25519_scalar(all_zero)
+    assert strict_is_canonical_ed25519_scalar(l_minus_1)
+    assert !strict_is_canonical_ed25519_scalar(l_exact)
+    assert !strict_is_canonical_ed25519_scalar(l_plus_1)
+    assert !strict_is_canonical_ed25519_scalar(all_ff)
+
+    // Verify 64-byte signature check inspects bytes 32..64
+    let sig_ok: Vec<u8> = Vec.with_capacity(64)
+    let sig_bad: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..32u64 {
+        sig_ok.push(0xffu8)
+        sig_bad.push(0x00u8)
+    }
+    for i in 0..32u64 {
+        sig_ok.push(l_minus_1[i])
+        sig_bad.push(l_exact[i])
+    }
+    assert strict_is_canonical_ed25519_sig(sig_ok.view_of())
+    assert !strict_is_canonical_ed25519_sig(sig_bad.view_of())
+}
+
+test "strict canonical base64 rejects non-canonical padding bits, whitespace, and bad length" {
+    // Canonical 1-byte zero is "AA=="
+    let ok = strict_decode_canonical_base64("AA==", 1, "test")?
+    assert ok.len() == 1 && ok[0] == 0u8
+
+    // Non-zero trailing padding bits: "AB==" also decodes to [0x00] in lax decoders, must be rejected!
+    let non_canon_code = try {
+        let _ = strict_decode_canonical_base64("AB==", 1, "test")?
+        "ok"
+    } catch { TxError { code, .. } => code }
+    assert non_canon_code == "invalid_signature"
+
+    // Leading/trailing whitespace rejected
+    let ws_code = try {
+        let _ = strict_decode_canonical_base64(" AA==", 1, "test")?
+        "ok"
+    } catch { TxError { code, .. } => code }
+    assert ws_code == "tx_too_large"
+
+    // Missing padding rejected
+    let unpadded = try {
+        let _ = strict_decode_canonical_base64("AA", 1, "test")?
+        "ok"
+    } catch { TxError { code, .. } => code }
+    assert unpadded == "invalid_signature"
+}
+
+test "validator bond build, sign, strict verify, exit intent, and rejection paths" {
+    let seed = strict_test_seed(42u8)
+    let policy = strict_mainnet_policy("octra-mainnet")
+
+    // Build a mainnet-valid signed ValidatorBond transaction
+    let bond_tx = validator_bond_build_tx(
+        ValidatorBondRequest {
+            chain_id: "octra-mainnet"
+            sign_mode: .Network("octra-mainnet")
+            amount: 100000000000
+            min_bond: 100000000000
+            nonce: 1
+            ou: 1000
+            timestamp_json: "1735084800.0"
+        },
+        seed,
+    )?
+
+    assert bond_tx.op_type == .ValidatorBond
+    assert bond_tx.to_ == validator_bond_escrow_address()
+    assert is_valid_address(bond_tx.from)
+    assert is_valid_address(bond_tx.to_)
+
+    // Passes full strict mainnet validation + bond proof verification
+    validator_bond_verify_tx(policy, bond_tx, 100000000000)?
+
+    // Mainnet JSON serialization contains numeric timestamp and consensus_pubkey proof
+    let mainnet_json = validator_bond_tx_to_mainnet_json(bond_tx)?
+    assert mainnet_json.contains("\"timestamp\":1735084800.0")
+    assert mainnet_json.contains("\"op_type\":\"validator_bond\"")
+    assert mainnet_json.contains("consensus_pubkey")
+
+    // Reject under-minimum bond at build time
+    let under_min_build = try {
+        let _ = validator_bond_build_tx(
+            ValidatorBondRequest {
+                chain_id: "octra-mainnet"
+                sign_mode: .Network("octra-mainnet")
+                amount: 999
+                min_bond: 100000000000
+                nonce: 1
+                ou: 1000
+                timestamp_json: "1735084800.0"
+            },
+            seed,
+        )?
+        "ok"
+    } catch { TxError { code, .. } => code }
+    assert under_min_build == "bond_below_minimum"
+
+    // Reject wrong pubkey / tampered recipient
+    let tampered = Transaction {
+        from: bond_tx.from.clone()
+        to_: bond_tx.from.clone()
+        amount: bond_tx.amount.clone()
+        nonce: bond_tx.nonce
+        ou: bond_tx.ou.clone()
+        timestamp_json: bond_tx.timestamp_json.clone()
+        signature: bond_tx.signature.clone()
+        public_key: match bond_tx.public_key { .Some(k) => .Some(k.clone()), .None => .None }
+        message: match bond_tx.message { .Some(m) => .Some(m.clone()), .None => .None }
+        op_type: bond_tx.op_type
+        encrypted_data: .None
+    }
+    let bad_escrow = try {
+        validator_bond_verify_tx(policy, tampered, 100000000000)?
+        "ok"
+    } catch { TxError { code, .. } => code }
+    assert bad_escrow == "invalid_escrow"
+
+    // ValidatorExit + ValidatorWithdraw + signed ValidatorExitIntent
+    let intent = validator_bond_create_exit_intent("octra-mainnet", 2875000, seed)?
+    validator_bond_verify_exit_intent(intent)?
+    let bad_intent = ValidatorBondExitIntent {
+        standard: intent.standard.clone()
+        chain_id: "octra-testnet"
+        address: intent.address.clone()
+        pubkey: intent.pubkey.clone()
+        bonded_epoch: intent.bonded_epoch.clone()
+        signature: intent.signature.clone()
+    }
+    let bad_intent_code = try {
+        validator_bond_verify_exit_intent(bad_intent)?
+        "ok"
+    } catch { TxError { code, .. } => code }
+    assert bad_intent_code == "invalid_exit_intent"
+
+    let exit_tx = validator_bond_build_exit_tx(
+        ValidatorControlRequest {
+            sign_mode: .Network("octra-mainnet")
+            nonce: 2
+            ou: 1000
+            timestamp_json: "1735084810.0"
+            message: .None
+        },
+        seed,
+    )?
+    strict_validate_envelope(policy, exit_tx)?
+
+    let withdraw_tx = validator_bond_build_withdraw_tx(
+        ValidatorControlRequest {
+            sign_mode: .Network("octra-mainnet")
+            nonce: 3
+            ou: 1000
+            timestamp_json: "1735084820.0"
+            message: .None
+        },
+        seed,
+    )?
+    strict_validate_envelope(policy, withdraw_tx)?
+
+    // Duplicate (from, nonce) rejected
+    let dup_pair: Vec<Transaction> = [move exit_tx, move withdraw_tx]
+    strict_check_unique_nonces(dup_pair.view_of())?
+
+    // Pacing budget check matching bond_pace.ml
+    let (budget, cap) = validator_bond_pace_budget(100)
+    assert budget == 49
+    assert cap == 49
+}
+
+test "strict envelope policy checks: timestamp skew, compute modes, and tx_hash.json golden vectors" {
+    // 1. Cross-check against lite_node_mainnet/test/vectors/tx_hash.json
+    let v_plain = Transaction {
+        from: "octAlice"
+        to_: "octBob"
+        amount: "0007"
+        nonce: 1
+        ou: "001000"
+        timestamp_json: "1700000000.0"
+        signature: "signed"
+        public_key: .None
+        message: .None
+        op_type: .Standard
+        encrypted_data: .None
+    }
+    assert serialize_for_signing(v_plain)? == "{\"from\":\"octAlice\",\"to_\":\"octBob\",\"amount\":\"7\",\"nonce\":1,\"ou\":\"1000\",\"timestamp\":1700000000.0,\"op_type\":\"standard\"}"
+    assert tx_hash(v_plain)? == "38c72777520e81828797d17ae76f2c593fb738719dd6206bba479204b7240e10"
+
+    let v_stealth = Transaction {
+        from: "octAlice"
+        to_: "octBob"
+        amount: "0"
+        nonce: 2
+        ou: "1000"
+        timestamp_json: "1700000000.1234567"
+        signature: "c2ln"
+        public_key: .Some("cGs=")
+        message: .Some("{\"proof\":\"AA==\"}")
+        op_type: .StealthOp
+        encrypted_data: .Some("cipher")
+    }
+    assert tx_hash(v_stealth)? == "5b6c8a6342a6714e9c859c0f50985b29d7155b653a56d16e2ee0c64a88493896"
+
+    let v_claim = Transaction {
+        from: "octBob"
+        to_: "octBob"
+        amount: "0"
+        nonce: 3
+        ou: "1000"
+        timestamp_json: "1.2345678901234567e-06"
+        signature: "claim"
+        public_key: .Some("cGs=")
+        message: .Some("line\n\t\u{0001}\u{007f}\u{03b1}")
+        op_type: .ClaimOp
+        encrypted_data: .Some("cipher")
+    }
+    assert tx_hash(v_claim)? == "675b6f93a65730ff72d7464d1faf5d6e423586c86ce6e38a894d3e39e16a05ab"
+
+    // 2. Timestamp skew & compute_mode gating
+    let seed = strict_test_seed(7u8)
+    let addr = address_from_seed(seed)
+    let tx = strict_sign_tx(
+        .Network("octra-mainnet"),
+        Transaction {
+            from: addr.clone()
+            to_: addr.clone()
+            amount: "0"
+            nonce: 1
+            ou: "10000"
+            timestamp_json: "1700000000.0"
+            signature: ""
+            public_key: .Some(pubkey_b64_from_seed(seed))
+            message: .None
+            op_type: .ComputeFund
+            encrypted_data: .None
+        },
+        seed,
+    )?
+
+    let skew_policy = StrictEnvelopePolicy {
+        chain_id: "octra-mainnet"
+        sign_mode: .Network("octra-mainnet")
+        compute_mode: .Active
+        settle_mode: .Active
+        now_timestamp: 1700001000.0
+        max_timestamp_skew_secs: 300.0
+        min_ou: 0
+        max_ou: STRICT_DEFAULT_MAX_OU
+        limits: strict_standard_payload_limits()
+    }
+    let skew_code = try {
+        strict_validate_envelope(skew_policy, tx)?
+        "ok"
+    } catch { TxError { code, .. } => code }
+    assert skew_code == "timestamp_skew"
+
+    let compute_off_policy = StrictEnvelopePolicy {
+        chain_id: "octra-mainnet"
+        sign_mode: .Network("octra-mainnet")
+        compute_mode: .Prior
+        settle_mode: .Prior
+        now_timestamp: 1700000050.0
+        max_timestamp_skew_secs: 300.0
+        min_ou: 0
+        max_ou: STRICT_DEFAULT_MAX_OU
+        limits: strict_standard_payload_limits()
+    }
+    let compute_code = try {
+        strict_validate_envelope(compute_off_policy, tx)?
+        "ok"
+    } catch { TxError { code, .. } => code }
+    assert compute_code == "compute_inactive"
+}

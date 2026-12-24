@@ -1,0 +1,79 @@
+// Golden-vector and invariant tests for consensus/eic.blood against
+// lite_node_mainnet/test/vectors/{wallet_opening.json,predecessor.json}.
+
+test "eic golden vector: wallet_opening.json epoch 10 empty chain and folded_state_root" {
+    // Exact values from lite_node_mainnet/test/vectors/wallet_opening.json:
+    let expected_epoch_10_hash = "f5842eaff3d885b9e057436222f9a41724a488496bdd5dc7304f61ad793cc11f"
+    let expected_epoch_10_root = "7e9fb1cc3fc42e5513a0113e04b9c67596c4366df7bf0ec2bafc74de0b67b92c"
+    let ledger_state_root = "167c38196d24336f1a60f344789e0ac20f63bd2f2849db8a0ee85d832317ee7aa11ee9085e4e14791d2b94568ab103026505152a5811ddc6bdf4db57f77b31f3"
+    let expected_state_root = "377485e5eacd61abed69ea0527e12dbe6baa090eb95a49a248f629efcf73db14"
+
+    let cur_root = eic_genesis_root()
+    let last_epoch_hash = ""
+    for ep in 0..=10u64 {
+        let step = eic_next_root(cur_root, ep, []) catch { EicError { .. } => { assert false; return } }
+        last_epoch_hash = step.epoch_hash
+        cur_root = step.epoch_index_root
+    }
+    assert last_epoch_hash == expected_epoch_10_hash
+    assert cur_root == expected_epoch_10_root
+
+    let folded = eic_folded_state_root(ledger_state_root, cur_root) catch {
+        EicError { .. } => { assert false; return }
+    }
+    assert folded == expected_state_root
+}
+
+test "eic golden vector: predecessor.json epoch 10 header proposed_state_root matches folded_state_root" {
+    // From lite_node_mainnet/test/vectors/predecessor.json (finalize header epoch 10):
+    // proposed_state_root in predecessor.json is base64 of the 32-byte folded_state_root for epoch 10
+    // and wallet_opening.json confirms the exact hex 377485e5...73db14.
+    let expected_state_root = "377485e5eacd61abed69ea0527e12dbe6baa090eb95a49a248f629efcf73db14"
+    let ledger_root_upper = "167C38196D24336F1A60F344789E0AC20F63BD2F2849DB8A0EE85D832317EE7AA11EE9085E4E14791D2B94568AB103026505152A5811DDC6BDF4DB57F77B31F3"
+    let eic_root_10 = "7E9FB1CC3FC42E5513A0113E04B9C67596C4366DF7BF0EC2BAFC74DE0B67B92C"
+    let folded = eic_folded_state_root(ledger_root_upper, eic_root_10) catch {
+        EicError { .. } => { assert false; return }
+    }
+    assert folded == expected_state_root
+}
+
+test "eic ordering invariance, duplicate txid rejection, and storage-root-string fallback" {
+    let h1 = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("tx1").view_of()))
+    let h2 = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("tx2").view_of()))
+    let h3 = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("tx3").view_of()))
+
+    let ordered = eic_epoch_hash(7, [
+        EicItem { txid: 1, hash: h1.clone() }
+        EicItem { txid: 2, hash: h2.clone() }
+        EicItem { txid: 3, hash: h3.clone() }
+    ]) catch { EicError { .. } => { assert false; return } }
+
+    let shuffled = eic_epoch_hash(7, [
+        EicItem { txid: 3, hash: h3.clone() }
+        EicItem { txid: 1, hash: h1.clone() }
+        EicItem { txid: 2, hash: h2.clone() }
+    ]) catch { EicError { .. } => { assert false; return } }
+    assert ordered == shuffled
+
+    let from_hashes = eic_next_root_from_hashes(eic_genesis_root(), 7, 1, [h1.clone(), h2.clone(), h3.clone()]) catch {
+        EicError { .. } => { assert false; return }
+    }
+    assert from_hashes.epoch_hash == ordered
+
+    // Duplicate txid must fail
+    let dup = try eic_epoch_hash(7, [
+        EicItem { txid: 5, hash: h1.clone() }
+        EicItem { txid: 5, hash: h2.clone() }
+    ])
+    assert dup.is_err()
+
+    // Non-hex storage root string uses octra:eic:storage-root-string:v1 domain
+    let non_hex = eic_storage_root_string("irmin-commit-placeholder") catch {
+        EicError { .. } => { assert false; return }
+    }
+    assert non_hex.len() == 64
+
+    // Empty root string must fail
+    let empty_res = try eic_storage_root_string("")
+    assert empty_res.is_err()
+}

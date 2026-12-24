@@ -1,0 +1,545 @@
+// Exact 1:1 Octra mainnet schema_version=3 snapshot parsers & encoders:
+// HEAD.json, ready_roots, opening_parents, and ledger.dat (octra-ledger-image*).
+
+pub const LEDGER_DAT_PRIOR_MAGIC: str = "octra-ledger-image\n"
+pub const LEDGER_DAT_PATH64_MAGIC: str = "octra-ledger-image-2\n"
+pub const LEDGER_DAT_FULL64_MAGIC: str = "octra-ledger-image-3\n"
+pub const LEDGER_DAT_REFS_MAGIC: str = "octra-ledger-image-refs\n"
+pub const LEDGER_DAT_MAX_PATH_PARTS: u64 = 1024
+pub const LEDGER_DAT_MAX_ITEM: u64 = 4000000
+
+pub struct LedgerDatError {
+    pub msg: str
+}
+
+// --- 1. HEAD.json (schema_version = 3) ---
+
+@derive(std.Json, Eq, Show)
+pub struct LedgerDatHead {
+    pub schema_version: u64
+    pub generation: u64
+    pub epoch_id: u64
+    pub state_root: str
+    pub ledger_state_root: Option<str>
+    pub irmin_commit: Option<str>
+    pub txid_hi: str
+    pub txlog_seg: Option<u64>
+    pub txlog_off: Option<u64>
+    pub epochlog_off: Option<u64>
+    pub commit_id: str
+    pub ts: f64
+    pub quorum_cert_hash: Option<str>
+    pub epoch_index_hash: Option<str>
+    pub epoch_index_root: Option<str>
+}
+
+pub fn ledger_dat_parse_head(json: str) -> LedgerDatHead fails { LedgerDatError } {
+    let head = std.json.decode<LedgerDatHead>(json) catch {
+        std.json.Bad { .. } => fail LedgerDatError { msg: "HEAD.json is invalid json" }
+    }
+    if head.schema_version < 1 || head.schema_version > 3 {
+        fail LedgerDatError { msg: "HEAD schema is unsupported" }
+    }
+    if head.state_root.len() == 0 {
+        fail LedgerDatError { msg: "HEAD state root is empty" }
+    }
+    if head.commit_id.len() == 0 {
+        fail LedgerDatError { msg: "HEAD commit identity is empty" }
+    }
+    let txid = std.num.parse_i64(head.txid_hi) catch {
+        std.Malformed { .. } => fail LedgerDatError { msg: "HEAD txid_hi is invalid" }
+        std.Overflow { .. } => fail LedgerDatError { msg: "HEAD txid_hi overflow" }
+    }
+    if txid < -1 {
+        fail LedgerDatError { msg: "HEAD transaction high-water is invalid" }
+    }
+    if head.txlog_seg.is_some() != head.txlog_off.is_some() {
+        fail LedgerDatError { msg: "HEAD transaction position is incomplete" }
+    }
+    if head.epoch_index_hash.is_some() != head.epoch_index_root.is_some() {
+        fail LedgerDatError { msg: "HEAD epoch commitment is incomplete" }
+    }
+    head
+}
+
+// --- 2. ready_roots & opening_parents (root_win.ml) ---
+
+priv fn ld_read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24)
+        | (data[off + 1].to_u32() << 16)
+        | (data[off + 2].to_u32() << 8)
+        | data[off + 3].to_u32()
+}
+
+priv fn ld_read_u64_be(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 56)
+        | (data[off + 1].to_u64() << 48)
+        | (data[off + 2].to_u64() << 40)
+        | (data[off + 3].to_u64() << 32)
+        | (data[off + 4].to_u64() << 24)
+        | (data[off + 5].to_u64() << 16)
+        | (data[off + 6].to_u64() << 8)
+        | data[off + 7].to_u64()
+}
+
+priv fn ld_read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+priv fn ld_read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+        | (data[off + 4].to_u64() << 32)
+        | (data[off + 5].to_u64() << 40)
+        | (data[off + 6].to_u64() << 48)
+        | (data[off + 7].to_u64() << 56)
+}
+
+@derive(Eq, Show)
+pub struct LedgerDatReadyRootItem {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub commit_round: u32
+    pub raw_len: u64
+}
+
+@derive(Eq, Show)
+pub struct LedgerDatOpeningParent {
+    pub offset: u64
+    pub raw_len: u64
+    pub chain_id: str
+    pub epoch_id: u64
+    pub commit_round: u32
+}
+
+priv fn parse_finalize_prefix(blob: [u8]) -> (str, u64, u32) fails { LedgerDatError } {
+    if blob.len() < 4 {
+        fail LedgerDatError { msg: "finalize entry truncated" }
+    }
+    let clen = ld_read_u32_be(blob, 0).to_u64()
+    if 4 + clen + 12 > blob.len() {
+        fail LedgerDatError { msg: "finalize entry header truncated" }
+    }
+    let chain_id = std.text.from_utf8_slice(blob[4..4 + clen]) catch {
+        std.Malformed { .. } => fail LedgerDatError { msg: "finalize chain_id invalid utf-8" }
+    }
+    let epoch_id = ld_read_u64_be(blob, 4 + clen)
+    let commit_round = ld_read_u32_be(blob, 4 + clen + 8)
+    (chain_id, epoch_id, commit_round)
+}
+
+pub fn ledger_dat_parse_ready_roots(data: [u8]) -> Vec<LedgerDatReadyRootItem> fails { LedgerDatError } {
+    if data.len() < 4 {
+        fail LedgerDatError { msg: "ready_roots header truncated" }
+    }
+    let count = ld_read_u32_be(data, 0).to_u64()
+    if count > 4096 {
+        fail LedgerDatError { msg: "ready_roots count exceeds limit" }
+    }
+    let out: Vec<LedgerDatReadyRootItem> = Vec.with_capacity(count)
+    let pos: u64 = 4
+    for _ in 0..count {
+        if pos + 4 > data.len() {
+            fail LedgerDatError { msg: "ready_roots item length truncated" }
+        }
+        let item_len = ld_read_u32_be(data, pos).to_u64()
+        pos += 4
+        if item_len == 0 || item_len > LEDGER_DAT_MAX_ITEM || pos + item_len > data.len() {
+            fail LedgerDatError { msg: "ready_roots item truncated or invalid" }
+        }
+        let (chain_id, epoch_id, commit_round) = parse_finalize_prefix(data[pos..pos + item_len])?
+        out.push(LedgerDatReadyRootItem {
+            chain_id
+            epoch_id
+            commit_round
+            raw_len: item_len
+        })
+        pos += item_len
+    }
+    if pos != data.len() {
+        fail LedgerDatError { msg: "ready_roots has trailing bytes" }
+    }
+    out
+}
+
+pub fn ledger_dat_scan_opening_parents(
+    data: [u8],
+    max_records: u64,
+) -> Vec<LedgerDatOpeningParent> fails { LedgerDatError } {
+    let out: Vec<LedgerDatOpeningParent> = []
+    let pos: u64 = 0
+    let total = data.len()
+    while pos + 4 <= total {
+        if max_records > 0 && out.len() >= max_records {
+            break
+        }
+        let rec_len = ld_read_u32_be(data, pos).to_u64()
+        if rec_len == 0 || rec_len > LEDGER_DAT_MAX_ITEM {
+            fail LedgerDatError { msg: "opening_parents record size invalid at $pos" }
+        }
+        if pos + 4 + rec_len > total {
+            // Clean stop at chunk boundary
+            break
+        }
+        let rec_slice = data[pos + 4..pos + 4 + rec_len]
+        // Parent.encode = put_bytes(encode_cert) || put_bytes(encode_validator_set)
+        if rec_slice.len() < 4 {
+            fail LedgerDatError { msg: "opening_parents cert length truncated" }
+        }
+        let cert_len = ld_read_u32_be(rec_slice, 0).to_u64()
+        if 4 + cert_len > rec_slice.len() {
+            fail LedgerDatError { msg: "opening_parents cert truncated" }
+        }
+        let (chain_id, epoch_id, commit_round) = parse_finalize_prefix(rec_slice[4..4 + cert_len])?
+        out.push(LedgerDatOpeningParent {
+            offset: pos
+            raw_len: rec_len
+            chain_id
+            epoch_id
+            commit_round
+        })
+        pos = pos + 4 + rec_len
+    }
+    out
+}
+
+// --- 3. ledger.dat binary image format (ledger_image.ml) ---
+
+@derive(Copy, Eq, Show)
+pub enum LedgerDatEncoding {
+    Prior
+    Path64
+    Full64
+    Refs
+}
+
+@derive(Eq, Show)
+pub enum LedgerDatRecord {
+    Node(Vec<str>)
+    Value { path: Vec<str>, value: Vec<u8> }
+    Ref { path: Vec<str>, ref_kind: u8, id: u64, hash: str }
+    Finish { path: Vec<str>, hash: str }
+}
+
+pub fn ledger_dat_magic(enc: LedgerDatEncoding) -> str {
+    match enc {
+        .Prior => LEDGER_DAT_PRIOR_MAGIC
+        .Path64 => LEDGER_DAT_PATH64_MAGIC
+        .Full64 => LEDGER_DAT_FULL64_MAGIC
+        .Refs => LEDGER_DAT_REFS_MAGIC
+    }
+}
+
+pub fn ledger_dat_parse_header(data: [u8]) -> (LedgerDatEncoding, u64) fails { LedgerDatError } {
+    let limit = if data.len() < 32 { data.len() } else { 32 }
+    let nl_pos: Option<u64> = .None
+    for i in 0..limit {
+        if data[i] == 10u8 {
+            nl_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(end_idx) = nl_pos else {
+        fail LedgerDatError { msg: "ledger image header is invalid" }
+    }
+    let header_len = end_idx + 1
+    let line = std.text.from_utf8_slice(data[0..header_len]) catch {
+        std.Malformed { .. } => fail LedgerDatError { msg: "ledger image header is not utf-8" }
+    }
+    if line == LEDGER_DAT_PRIOR_MAGIC {
+        (.Prior, header_len)
+    } else if line == LEDGER_DAT_PATH64_MAGIC {
+        (.Path64, header_len)
+    } else if line == LEDGER_DAT_FULL64_MAGIC {
+        (.Full64, header_len)
+    } else if line == LEDGER_DAT_REFS_MAGIC {
+        (.Refs, header_len)
+    } else {
+        fail LedgerDatError { msg: "ledger image header is invalid: $line" }
+    }
+}
+
+pub fn ledger_dat_write_header(mut out: std.bytes.Bytes, enc: LedgerDatEncoding) {
+    out.push_str(ledger_dat_magic(enc))
+}
+
+priv fn write_path(mut out: std.bytes.Bytes, enc: LedgerDatEncoding, path: Vec<str>) {
+    for i in 0..path.len() {
+        let raw = std.bytes.of_str(path[i])
+        match enc {
+            .Prior => out.push_u32_le(raw.len().to_u32())
+            .Path64 => out.push_u64_le(raw.len())
+            .Full64 => out.push_u64_le(raw.len())
+            .Refs => out.push_u64_le(raw.len())
+        }
+        out.push_bytes(raw.view_of())
+    }
+}
+
+pub fn ledger_dat_write_record(mut out: std.bytes.Bytes, enc: LedgerDatEncoding, rec: LedgerDatRecord) {
+    match rec {
+        .Node(path) => {
+            out.push_u32_le(path.len().to_u32())
+            out.push_byte(1u8)
+            write_path(mut out, enc, path)
+        }
+        .Value { path, value } => {
+            out.push_u32_le(path.len().to_u32())
+            out.push_byte(2u8)
+            write_path(mut out, enc, path)
+            match enc {
+                .Prior => out.push_u32_le(value.len().to_u32())
+                .Path64 => out.push_u32_le(value.len().to_u32())
+                .Full64 => out.push_u64_le(value.len())
+                .Refs => out.push_u64_le(value.len())
+            }
+            out.push_bytes(value.view_of())
+        }
+        .Ref { path, ref_kind, id, hash } => {
+            out.push_u32_le(path.len().to_u32())
+            out.push_byte(ref_kind + 2u8)
+            write_path(mut out, enc, path)
+            out.push_u64_le(id)
+            let hraw = std.bytes.of_str(hash)
+            out.push_u64_le(hraw.len())
+            out.push_bytes(hraw.view_of())
+        }
+        .Finish { path, hash } => {
+            out.push_u32_le(path.len().to_u32())
+            out.push_byte(5u8)
+            write_path(mut out, enc, path)
+            let hraw = std.bytes.of_str(hash)
+            out.push_u64_le(hraw.len())
+            out.push_bytes(hraw.view_of())
+        }
+    }
+}
+
+pub fn ledger_dat_write_eof(mut out: std.bytes.Bytes) {
+    out.push_u32_le(0u32)
+}
+
+pub fn ledger_dat_encode_image(enc: LedgerDatEncoding, records: Vec<LedgerDatRecord>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    ledger_dat_write_header(mut out, enc)
+    for i in 0..records.len() {
+        ledger_dat_write_record(mut out, enc, records[i])
+    }
+    ledger_dat_write_eof(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn path_lt(a: Vec<str>, b: Vec<str>) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    a.len() < b.len()
+}
+
+pub fn ledger_dat_read_record(
+    data: [u8],
+    offset: u64,
+    enc: LedgerDatEncoding,
+) -> (Option<LedgerDatRecord>, u64) fails { LedgerDatError } {
+    let total = data.len()
+    if offset + 4 > total {
+        fail LedgerDatError { msg: "ledger image record count truncated at $offset" }
+    }
+    let count = ld_read_u32_le(data, offset).to_u64()
+    if count == 0 {
+        return (.None, offset + 4)
+    }
+    if count > LEDGER_DAT_MAX_PATH_PARTS {
+        fail LedgerDatError { msg: "ledger image path width exceeds limit" }
+    }
+    let pos = offset + 4
+    if pos >= total {
+        fail LedgerDatError { msg: "ledger image record kind truncated" }
+    }
+    let kind = data[pos]
+    pos += 1
+    let max_kind = if enc == .Refs { 5u8 } else { 2u8 }
+    if kind < 1u8 || kind > max_kind {
+        fail LedgerDatError { msg: "ledger image record kind is invalid: $kind" }
+    }
+    let path: Vec<str> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let plen = match enc {
+            .Prior => {
+                if pos + 4 > total {
+                    fail LedgerDatError { msg: "ledger image path length truncated" }
+                }
+                let v = ld_read_u32_le(data, pos).to_u64()
+                pos += 4
+                v
+            }
+            .Path64 => {
+                if pos + 8 > total {
+                    fail LedgerDatError { msg: "ledger image path length truncated" }
+                }
+                let v = ld_read_u64_le(data, pos)
+                pos += 8
+                v
+            }
+            .Full64 => {
+                if pos + 8 > total {
+                    fail LedgerDatError { msg: "ledger image path length truncated" }
+                }
+                let v = ld_read_u64_le(data, pos)
+                pos += 8
+                v
+            }
+            .Refs => {
+                if pos + 8 > total {
+                    fail LedgerDatError { msg: "ledger image path length truncated" }
+                }
+                let v = ld_read_u64_le(data, pos)
+                pos += 8
+                v
+            }
+        }
+        if pos + plen > total {
+            fail LedgerDatError { msg: "ledger image path part truncated" }
+        }
+        let part = std.text.from_utf8_slice(data[pos..pos + plen]) catch {
+            std.Malformed { .. } => fail LedgerDatError { msg: "ledger image path part invalid utf-8" }
+        }
+        path.push(part)
+        pos += plen
+    }
+    if kind == 1u8 {
+        return (.Some(LedgerDatRecord.Node(move path)), pos)
+    }
+    if kind == 2u8 {
+        let vlen = match enc {
+            .Prior => {
+                if pos + 4 > total {
+                    fail LedgerDatError { msg: "ledger image value length truncated" }
+                }
+                let v = ld_read_u32_le(data, pos).to_u64()
+                pos += 4
+                v
+            }
+            .Path64 => {
+                if pos + 4 > total {
+                    fail LedgerDatError { msg: "ledger image value length truncated" }
+                }
+                let v = ld_read_u32_le(data, pos).to_u64()
+                pos += 4
+                v
+            }
+            .Full64 => {
+                if pos + 8 > total {
+                    fail LedgerDatError { msg: "ledger image value length truncated" }
+                }
+                let v = ld_read_u64_le(data, pos)
+                pos += 8
+                v
+            }
+            .Refs => {
+                if pos + 8 > total {
+                    fail LedgerDatError { msg: "ledger image value length truncated" }
+                }
+                let v = ld_read_u64_le(data, pos)
+                pos += 8
+                v
+            }
+        }
+        if pos + vlen > total {
+            fail LedgerDatError { msg: "ledger image value truncated" }
+        }
+        let val: Vec<u8> = Vec.with_capacity(vlen)
+        for i in 0..vlen {
+            val.push(data[pos + i])
+        }
+        pos += vlen
+        return (.Some(LedgerDatRecord.Value { path: move path, value: move val }), pos)
+    }
+    if kind == 3u8 || kind == 4u8 {
+        if pos + 16 > total {
+            fail LedgerDatError { msg: "ledger image ref truncated" }
+        }
+        let id = ld_read_u64_le(data, pos)
+        let hlen = ld_read_u64_le(data, pos + 8)
+        pos += 16
+        if hlen > 256 || pos + hlen > total {
+            fail LedgerDatError { msg: "ledger image ref hash truncated" }
+        }
+        let hash = std.text.from_utf8_slice(data[pos..pos + hlen]) catch {
+            std.Malformed { .. } => fail LedgerDatError { msg: "ledger image ref hash invalid utf-8" }
+        }
+        pos += hlen
+        return (.Some(LedgerDatRecord.Ref { path: move path, ref_kind: kind - 2u8, id, hash }), pos)
+    }
+    // kind == 5 (Finish)
+    if pos + 8 > total {
+        fail LedgerDatError { msg: "ledger image finish hash length truncated" }
+    }
+    let hlen = ld_read_u64_le(data, pos)
+    pos += 8
+    if hlen > 256 || pos + hlen > total {
+        fail LedgerDatError { msg: "ledger image finish hash truncated" }
+    }
+    let hash = std.text.from_utf8_slice(data[pos..pos + hlen]) catch {
+        std.Malformed { .. } => fail LedgerDatError { msg: "ledger image finish hash invalid utf-8" }
+    }
+    pos += hlen
+    (.Some(LedgerDatRecord.Finish { path: move path, hash }), pos)
+}
+
+pub fn ledger_dat_scan_prefix(
+    data: [u8],
+    max_records: u64,
+) -> (LedgerDatEncoding, Vec<LedgerDatRecord>, bool) fails { LedgerDatError } {
+    let (enc, pos) = ledger_dat_parse_header(data)?
+    let out: Vec<LedgerDatRecord> = []
+    let prior: Option<Vec<str>> = .None
+    let reached_eof = false
+    while pos < data.len() {
+        if max_records > 0 && out.len() >= max_records {
+            break
+        }
+        let (maybe_rec, next_pos) = ledger_dat_read_record(data, pos, enc)?
+        match maybe_rec {
+            .None => {
+                reached_eof = true
+                pos = next_pos
+                break
+            }
+            .Some(rec) => {
+                let is_finish = match rec {
+                    .Finish { .. } => true
+                    _ => false
+                }
+                if !is_finish {
+                    let cur_path: Vec<str> = match rec {
+                        .Node(p) => p.clone()
+                        .Value { path, .. } => path.clone()
+                        .Ref { path, .. } => path.clone()
+                        .Finish { path, .. } => path.clone()
+                    }
+                    match prior {
+                        .Some(prev) => {
+                            if !path_lt(prev, cur_path) {
+                                fail LedgerDatError { msg: "ledger image paths are not strictly ordered" }
+                            }
+                        }
+                        .None => ()
+                    }
+                    prior = .Some(move cur_path)
+                }
+                out.push(move rec)
+                pos = next_pos
+            }
+        }
+    }
+    (enc, move out, reached_eof)
+}

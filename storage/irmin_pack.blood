@@ -1,0 +1,563 @@
+// Exact irmin-pack v3/v5 binary store reader & encoder:
+// store.control, store.dict, store.suffix pack entries, and index entries.
+
+pub const IRMIN_INDEX_ENTRY_SIZE: u64 = 45
+
+pub struct IrminError {
+    pub msg: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum IrminVersion {
+    V3
+    V5
+}
+
+@derive(Copy, Eq, Show)
+pub enum IrminControlStatus {
+    FromV1V2PostUpgrade
+    UsedNonMinimalIndexingStrategy
+    NoGcYet
+    Gced {
+        suffix_start_offset: u64
+        generation: u32
+        latest_gc_target_offset: u64
+        suffix_dead_bytes: u64
+    }
+}
+
+@derive(Eq, Show)
+pub struct IrminControl {
+    pub version: IrminVersion
+    pub dict_end_poff: u64
+    pub appendable_chunk_poff: u64
+    pub upgraded_from: Option<u32>
+    pub status: IrminControlStatus
+    pub volume_num: u32
+    pub chunk_start_idx: u32
+    pub chunk_num: u32
+    pub checksum: u64
+}
+
+pub struct IrminDict {
+    pub entries: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum IrminPackKind {
+    Contents
+    InodeV2Root
+    InodeV2Nonroot
+    CommitV2
+}
+
+@derive(Eq, Show)
+pub struct IrminInodeEntry {
+    pub step_dict_id: Option<u32>
+    pub step_name: str
+    pub is_node: bool
+    pub target_offset: u64
+}
+
+@derive(Eq, Show)
+pub struct IrminCommitInfo {
+    pub date: u64
+    pub author: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum IrminPackPayload {
+    Contents(Vec<u8>)
+    Inode {
+        depth: u64
+        length: u64
+        entries: Vec<IrminInodeEntry>
+    }
+    Commit {
+        node_offset: u64
+        parents: Vec<u64>
+        info: IrminCommitInfo
+    }
+}
+
+@derive(Eq, Show)
+pub struct IrminPackEntry {
+    pub hash: [u8; 32]
+    pub kind: IrminPackKind
+    pub payload_len: u64
+    pub payload: IrminPackPayload
+}
+
+@derive(Copy, Eq, Show)
+pub struct IrminIndexEntry {
+    pub key: [u8; 32]
+    pub offset: u64
+    pub length: u32
+    pub kind: IrminPackKind
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24)
+        | (data[off + 1].to_u32() << 16)
+        | (data[off + 2].to_u32() << 8)
+        | data[off + 3].to_u32()
+}
+
+priv fn read_u64_be(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 56)
+        | (data[off + 1].to_u64() << 48)
+        | (data[off + 2].to_u64() << 40)
+        | (data[off + 3].to_u64() << 32)
+        | (data[off + 4].to_u64() << 24)
+        | (data[off + 5].to_u64() << 16)
+        | (data[off + 6].to_u64() << 8)
+        | data[off + 7].to_u64()
+}
+
+priv fn read_hash32(data: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = data[off + i]
+    }
+    out
+}
+
+pub fn irmin_write_varint(mut out: std.bytes.Bytes, v: u64) {
+    let cur = v
+    while cur >= 128 {
+        out.push_byte(((cur & 0x7f) | 0x80).to_u8())
+        cur = cur >> 7
+    }
+    out.push_byte((cur & 0x7f).to_u8())
+}
+
+pub fn irmin_read_varint(data: [u8], off: u64) -> (u64, u64) fails { IrminError } {
+    let pos = off
+    let acc: u64 = 0
+    let shift: u64 = 0
+    while pos < data.len() {
+        let b = data[pos]
+        pos += 1
+        if shift >= 64 {
+            fail IrminError { msg: "irmin varint overflow" }
+        }
+        acc |= (b & 0x7fu8).to_u64() << shift
+        if (b & 0x80u8) == 0u8 {
+            return (acc, pos)
+        }
+        shift += 7
+    }
+    fail IrminError { msg: "irmin varint truncated" }
+}
+
+pub fn irmin_kind_to_byte(kind: IrminPackKind) -> u8 {
+    match kind {
+        .Contents => 66u8        // 'B'
+        .InodeV2Root => 82u8     // 'R'
+        .InodeV2Nonroot => 73u8  // 'I'
+        .CommitV2 => 68u8        // 'D'
+    }
+}
+
+pub fn irmin_kind_from_byte(b: u8) -> IrminPackKind fails { IrminError } {
+    if b == 66u8 { .Contents }
+    else if b == 82u8 { .InodeV2Root }
+    else if b == 73u8 { .InodeV2Nonroot }
+    else if b == 68u8 { .CommitV2 }
+    else { fail IrminError { msg: "unknown irmin pack kind byte: $b" } }
+}
+
+// --- 1. store.control v3/v5 parser & encoder ---
+
+pub fn irmin_encode_control(ctrl: IrminControl) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match ctrl.version {
+        .V3 => out.push_str("00000003")
+        .V5 => out.push_str("00000005")
+    }
+    out.push_u64_be(ctrl.dict_end_poff)
+    out.push_u64_be(ctrl.appendable_chunk_poff)
+    match ctrl.upgraded_from {
+        .None => out.push_byte(0u8)
+        .Some(v) => {
+            out.push_byte(1u8)
+            out.push_u32_be(v)
+        }
+    }
+    match ctrl.status {
+        .FromV1V2PostUpgrade => out.push_byte(0u8)
+        .UsedNonMinimalIndexingStrategy => out.push_byte(1u8)
+        .NoGcYet => out.push_byte(2u8)
+        .Gced { suffix_start_offset, generation, latest_gc_target_offset, suffix_dead_bytes } => {
+            out.push_byte(3u8)
+            out.push_u64_be(suffix_start_offset)
+            out.push_u32_be(generation)
+            out.push_u64_be(latest_gc_target_offset)
+            out.push_u64_be(suffix_dead_bytes)
+        }
+    }
+    out.push_u32_be(ctrl.volume_num)
+    out.push_u32_be(ctrl.chunk_start_idx)
+    out.push_u32_be(ctrl.chunk_num)
+    out.push_u64_be(ctrl.checksum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn irmin_parse_control(data: [u8]) -> IrminControl fails { IrminError } {
+    if data.len() < 8 + 8 + 8 + 1 + 1 + 4 + 4 + 4 + 8 {
+        fail IrminError { msg: "irmin control file truncated" }
+    }
+    let ver_str = std.text.from_utf8_slice(data[0..8]) catch {
+        std.Malformed { .. } => fail IrminError { msg: "irmin control version is not utf-8" }
+    }
+    let version = if ver_str == "00000003" {
+        IrminVersion.V3
+    } else if ver_str == "00000005" {
+        IrminVersion.V5
+    } else {
+        fail IrminError { msg: "unsupported irmin control version: $ver_str" }
+    }
+    let dict_end_poff = read_u64_be(data, 8)
+    let appendable_chunk_poff = read_u64_be(data, 16)
+    let pos: u64 = 24
+    let up_tag = data[pos]
+    pos += 1
+    let upgraded_from: Option<u32> = if up_tag == 0u8 {
+        .None
+    } else if up_tag == 1u8 {
+        if pos + 4 > data.len() {
+            fail IrminError { msg: "irmin control upgraded_from truncated" }
+        }
+        let v = read_u32_be(data, pos)
+        pos += 4
+        .Some(v)
+    } else {
+        fail IrminError { msg: "irmin control invalid upgraded_from tag" }
+    }
+    if pos >= data.len() {
+        fail IrminError { msg: "irmin control status truncated" }
+    }
+    let st_tag = data[pos]
+    pos += 1
+    let status = if st_tag == 0u8 {
+        IrminControlStatus.FromV1V2PostUpgrade
+    } else if st_tag == 1u8 {
+        IrminControlStatus.UsedNonMinimalIndexingStrategy
+    } else if st_tag == 2u8 {
+        IrminControlStatus.NoGcYet
+    } else if st_tag == 3u8 {
+        if pos + 28 > data.len() {
+            fail IrminError { msg: "irmin control gced status truncated" }
+        }
+        let suffix_start_offset = read_u64_be(data, pos)
+        let generation = read_u32_be(data, pos + 8)
+        let latest_gc_target_offset = read_u64_be(data, pos + 12)
+        let suffix_dead_bytes = read_u64_be(data, pos + 20)
+        pos += 28
+        IrminControlStatus.Gced {
+            suffix_start_offset
+            generation
+            latest_gc_target_offset
+            suffix_dead_bytes
+        }
+    } else {
+        fail IrminError { msg: "irmin control invalid status tag: $st_tag" }
+    }
+    if pos + 20 > data.len() {
+        fail IrminError { msg: "irmin control trailer truncated" }
+    }
+    let volume_num = read_u32_be(data, pos)
+    let chunk_start_idx = read_u32_be(data, pos + 4)
+    let chunk_num = read_u32_be(data, pos + 8)
+    let checksum = read_u64_be(data, pos + 12)
+    IrminControl {
+        version
+        dict_end_poff
+        appendable_chunk_poff
+        upgraded_from
+        status
+        volume_num
+        chunk_start_idx
+        chunk_num
+        checksum
+    }
+}
+
+// --- 2. store.dict binary dictionary reader & encoder ---
+
+pub fn irmin_encode_dict(entries: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..entries.len() {
+        let raw = std.bytes.of_str(entries[i])
+        out.push_u32_be(raw.len().to_u32())
+        out.push_bytes(raw.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn irmin_parse_dict(data: [u8]) -> IrminDict fails { IrminError } {
+    let entries: Vec<str> = []
+    let pos: u64 = 0
+    let total = data.len()
+    while pos < total {
+        if total - pos < 4 {
+            fail IrminError { msg: "irmin dict length prefix truncated at $pos" }
+        }
+        let slen = read_u32_be(data, pos).to_u64()
+        pos += 4
+        if pos + slen > total {
+            fail IrminError { msg: "irmin dict entry truncated at $pos" }
+        }
+        let s = std.text.from_utf8_slice(data[pos..pos + slen]) catch {
+            std.Malformed { .. } => fail IrminError { msg: "irmin dict entry invalid utf-8 at $pos" }
+        }
+        entries.push(s)
+        pos += slen
+    }
+    IrminDict { entries: move entries }
+}
+
+pub fn IrminDict.lookup(d: IrminDict, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < d.entries.len() {
+        .Some(d.entries[idx].clone())
+    } else {
+        .None
+    }
+}
+
+// --- 3. store.suffix / pack entry binary reader & encoder ---
+
+priv fn encode_pack_payload(payload: IrminPackPayload) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    match payload {
+        .Contents(bytes) => {
+            body.push_bytes(bytes.view_of())
+        }
+        .Inode { depth, length, entries } => {
+            irmin_write_varint(mut body, depth)
+            irmin_write_varint(mut body, length)
+            irmin_write_varint(mut body, entries.len())
+            for i in 0..entries.len() {
+                let e = entries[i]
+                match e.step_dict_id {
+                    .Some(did) => {
+                        body.push_byte(1u8)
+                        irmin_write_varint(mut body, did.to_u64())
+                    }
+                    .None => {
+                        body.push_byte(0u8)
+                        let sraw = std.bytes.of_str(e.step_name)
+                        irmin_write_varint(mut body, sraw.len())
+                        body.push_bytes(sraw.view_of())
+                    }
+                }
+                body.push_byte(if e.is_node { 1u8 } else { 0u8 })
+                body.push_u64_be(e.target_offset)
+            }
+        }
+        .Commit { node_offset, parents, info } => {
+            body.push_u64_be(node_offset)
+            irmin_write_varint(mut body, parents.len())
+            for i in 0..parents.len() {
+                body.push_u64_be(parents[i])
+            }
+            body.push_u64_be(info.date)
+            let araw = std.bytes.of_str(info.author)
+            irmin_write_varint(mut body, araw.len())
+            body.push_bytes(araw.view_of())
+            let mraw = std.bytes.of_str(info.message)
+            irmin_write_varint(mut body, mraw.len())
+            body.push_bytes(mraw.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move body)
+}
+
+pub fn irmin_encode_pack_entry(
+    hash: [u8; 32],
+    kind: IrminPackKind,
+    payload: IrminPackPayload,
+) -> Vec<u8> {
+    let body = encode_pack_payload(payload)
+    let out = std.bytes.Bytes.with_capacity(33 + 10 + body.len())
+    out.push_bytes(hash)
+    out.push_byte(irmin_kind_to_byte(kind))
+    irmin_write_varint(mut out, body.len())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_inode_payload(body: [u8], dict: IrminDict) -> IrminPackPayload fails { IrminError } {
+    let (depth, p1) = irmin_read_varint(body, 0)?
+    let (length, p2) = irmin_read_varint(body, p1)?
+    let (count, pos) = irmin_read_varint(body, p2)?
+    let entries: Vec<IrminInodeEntry> = Vec.with_capacity(count)
+    for _ in 0..count {
+        if pos >= body.len() {
+            fail IrminError { msg: "irmin inode entry truncated" }
+        }
+        let tag = body[pos]
+        pos += 1
+        let step_dict_id: Option<u32> = .None
+        let step_name: str = ""
+        if tag == 1u8 {
+            let (did_u64, next_p) = irmin_read_varint(body, pos)?
+            pos = next_p
+            let did = did_u64.to_u32()
+            step_dict_id = .Some(did)
+            step_name = dict.lookup(did) ?? ""
+        } else if tag == 0u8 {
+            let (slen, next_p) = irmin_read_varint(body, pos)?
+            pos = next_p
+            if pos + slen > body.len() {
+                fail IrminError { msg: "irmin inode step name truncated" }
+            }
+            step_name = std.text.from_utf8_slice(body[pos..pos + slen]) catch {
+                std.Malformed { .. } => fail IrminError { msg: "irmin inode step name invalid utf-8" }
+            }
+            pos += slen
+        } else {
+            fail IrminError { msg: "irmin inode invalid step tag" }
+        }
+        if pos + 9 > body.len() {
+            fail IrminError { msg: "irmin inode target truncated" }
+        }
+        let is_node = body[pos] != 0u8
+        let target_offset = read_u64_be(body, pos + 1)
+        pos += 9
+        entries.push(IrminInodeEntry {
+            step_dict_id
+            step_name
+            is_node
+            target_offset
+        })
+    }
+    .Inode { depth, length, entries: move entries }
+}
+
+priv fn parse_commit_payload(body: [u8]) -> IrminPackPayload fails { IrminError } {
+    if body.len() < 8 {
+        fail IrminError { msg: "irmin commit node_offset truncated" }
+    }
+    let node_offset = read_u64_be(body, 0)
+    let (pcount, pos) = irmin_read_varint(body, 8)?
+    let parents: Vec<u64> = Vec.with_capacity(pcount)
+    for _ in 0..pcount {
+        if pos + 8 > body.len() {
+            fail IrminError { msg: "irmin commit parent truncated" }
+        }
+        parents.push(read_u64_be(body, pos))
+        pos += 8
+    }
+    if pos + 8 > body.len() {
+        fail IrminError { msg: "irmin commit date truncated" }
+    }
+    let date = read_u64_be(body, pos)
+    pos += 8
+    let (alen, p_a) = irmin_read_varint(body, pos)?
+    pos = p_a
+    if pos + alen > body.len() {
+        fail IrminError { msg: "irmin commit author truncated" }
+    }
+    let author = std.text.from_utf8_slice(body[pos..pos + alen]) catch {
+        std.Malformed { .. } => fail IrminError { msg: "irmin commit author invalid utf-8" }
+    }
+    pos += alen
+    let (mlen, p_m) = irmin_read_varint(body, pos)?
+    pos = p_m
+    if pos + mlen > body.len() {
+        fail IrminError { msg: "irmin commit message truncated" }
+    }
+    let message = std.text.from_utf8_slice(body[pos..pos + mlen]) catch {
+        std.Malformed { .. } => fail IrminError { msg: "irmin commit message invalid utf-8" }
+    }
+    .Commit {
+        node_offset
+        parents: move parents
+        info: IrminCommitInfo { date, author, message }
+    }
+}
+
+pub fn irmin_parse_pack_entry(
+    data: [u8],
+    offset: u64,
+    dict: IrminDict,
+) -> (IrminPackEntry, u64) fails { IrminError } {
+    if offset + 33 > data.len() {
+        fail IrminError { msg: "irmin pack entry header truncated at $offset" }
+    }
+    let hash = read_hash32(data, offset)
+    let kind = irmin_kind_from_byte(data[offset + 32])?
+    let (payload_len, body_start) = irmin_read_varint(data, offset + 33)?
+    let body_end = body_start + payload_len
+    if body_end > data.len() {
+        fail IrminError { msg: "irmin pack entry payload truncated at $offset" }
+    }
+    let body = data[body_start..body_end]
+    let payload = match kind {
+        .Contents => {
+            let v: Vec<u8> = Vec.with_capacity(body.len())
+            for i in 0..body.len() {
+                v.push(body[i])
+            }
+            IrminPackPayload.Contents(move v)
+        }
+        .InodeV2Root => parse_inode_payload(body, dict)?
+        .InodeV2Nonroot => parse_inode_payload(body, dict)?
+        .CommitV2 => parse_commit_payload(body)?
+    }
+    (IrminPackEntry { hash, kind, payload_len, payload: move payload }, body_end)
+}
+
+pub fn irmin_scan_pack_entries(data: [u8], dict: IrminDict) -> Vec<IrminPackEntry> fails { IrminError } {
+    let out: Vec<IrminPackEntry> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let (entry, next_pos) = irmin_parse_pack_entry(data, pos, dict)?
+        out.push(move entry)
+        pos = next_pos
+    }
+    out
+}
+
+// --- 4. index entry parser & encoder (45 bytes: key[32] + offset[8] + length[4] + kind[1]) ---
+
+pub fn irmin_encode_index_entry(entry: IrminIndexEntry) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(IRMIN_INDEX_ENTRY_SIZE)
+    out.push_bytes(entry.key)
+    out.push_u64_be(entry.offset)
+    out.push_u32_be(entry.length)
+    out.push_byte(irmin_kind_to_byte(entry.kind))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn irmin_parse_index_entry(data: [u8], offset: u64) -> IrminIndexEntry fails { IrminError } {
+    if offset + IRMIN_INDEX_ENTRY_SIZE > data.len() {
+        fail IrminError { msg: "irmin index entry truncated at $offset" }
+    }
+    let key = read_hash32(data, offset)
+    let val_offset = read_u64_be(data, offset + 32)
+    let length = read_u32_be(data, offset + 40)
+    let kind = irmin_kind_from_byte(data[offset + 44])?
+    IrminIndexEntry {
+        key
+        offset: val_offset
+        length
+        kind
+    }
+}
+
+pub fn irmin_scan_index(data: [u8]) -> Vec<IrminIndexEntry> fails { IrminError } {
+    if data.len() % IRMIN_INDEX_ENTRY_SIZE != 0 {
+        fail IrminError { msg: "irmin index size not a multiple of entry size" }
+    }
+    let count = data.len() / IRMIN_INDEX_ENTRY_SIZE
+    let out: Vec<IrminIndexEntry> = Vec.with_capacity(count)
+    for i in 0..count {
+        let entry = irmin_parse_index_entry(data, i * IRMIN_INDEX_ENTRY_SIZE)?
+        out.push(entry)
+    }
+    out
+}

@@ -1,0 +1,150 @@
+// Tests for irmin-pack v3/v5 store.control, store.dict, store.suffix pack entries, and index entries.
+
+test "irmin store.control v3 and v5 roundtrip and corruption rejection" {
+    let ctrl_v5 = IrminControl {
+        version: .V5
+        dict_end_poff: 4096
+        appendable_chunk_poff: 1048576
+        upgraded_from: .Some(3u32)
+        status: .Gced {
+            suffix_start_offset: 65536
+            generation: 14u32
+            latest_gc_target_offset: 131072
+            suffix_dead_bytes: 512
+        }
+        volume_num: 2u32
+        chunk_start_idx: 10u32
+        chunk_num: 3u32
+        checksum: 0xdeadbeef
+    }
+    let raw = irmin_encode_control(ctrl_v5)
+    let parsed = irmin_parse_control(raw.view_of())?
+    assert parsed == ctrl_v5
+
+    let ctrl_v3 = IrminControl {
+        version: .V3
+        dict_end_poff: 128
+        appendable_chunk_poff: 2048
+        upgraded_from: .None
+        status: .NoGcYet
+        volume_num: 0u32
+        chunk_start_idx: 0u32
+        chunk_num: 1u32
+        checksum: 12345
+    }
+    let raw3 = irmin_encode_control(ctrl_v3)
+    assert irmin_parse_control(raw3.view_of())? == ctrl_v3
+
+    // Reject unknown version
+    let bad = raw3.slice(0, raw3.len())
+    bad[7] = 57u8 // '9'
+    let ok = try {
+        let _ = irmin_parse_control(bad.view_of())?
+        true
+    } catch { IrminError { .. } => false }
+    assert !ok
+}
+
+test "irmin store.dict encode, parse, and ID lookup" {
+    let raw = irmin_encode_dict(["accounts", "octAlice", "balance", "circles"])
+    let dict = irmin_parse_dict(raw.view_of())?
+    assert dict.entries.len() == 4
+    assert dict.lookup(0u32) == .Some("accounts")
+    assert dict.lookup(1u32) == .Some("octAlice")
+    assert dict.lookup(3u32) == .Some("circles")
+    assert dict.lookup(4u32) == .None
+}
+
+test "irmin pack suffix entries (Contents, InodeV2Root, CommitV2) and index scan" {
+    let dict_raw = irmin_encode_dict(["accounts", "octAlice"])
+    let dict = irmin_parse_dict(dict_raw.view_of())?
+
+    let h_contents = std.crypto.sha256(std.bytes.of_str("leaf").view_of())
+    let e_contents = irmin_encode_pack_entry(
+        h_contents,
+        .Contents,
+        .Contents(std.bytes.of_str("{\"balance\":\"1000\"}")),
+    )
+
+    let h_inode = std.crypto.sha256(std.bytes.of_str("inode").view_of())
+    let e_inode = irmin_encode_pack_entry(
+        h_inode,
+        .InodeV2Root,
+        .Inode {
+            depth: 0
+            length: 2
+            entries: [
+                IrminInodeEntry {
+                    step_dict_id: .Some(0u32)
+                    step_name: "accounts"
+                    is_node: true
+                    target_offset: 0
+                },
+                IrminInodeEntry {
+                    step_dict_id: .None
+                    step_name: "inline_step"
+                    is_node: false
+                    target_offset: 64
+                },
+            ]
+        },
+    )
+
+    let h_commit = std.crypto.sha256(std.bytes.of_str("commit").view_of())
+    let e_commit = irmin_encode_pack_entry(
+        h_commit,
+        .CommitV2,
+        .Commit {
+            node_offset: e_contents.len()
+            parents: [0]
+            info: IrminCommitInfo {
+                date: 1798152401
+                author: "octra"
+                message: "epoch 2876612"
+            }
+        },
+    )
+
+    let suffix = std.bytes.Bytes.new()
+    suffix.push_bytes(e_contents.view_of())
+    suffix.push_bytes(e_inode.view_of())
+    suffix.push_bytes(e_commit.view_of())
+    let suffix_vec = std.bytes.Bytes.into_vec(move suffix)
+
+    let entries = irmin_scan_pack_entries(suffix_vec.view_of(), dict)?
+    assert entries.len() == 3
+    assert entries[0].kind == .Contents
+    assert entries[1].kind == .InodeV2Root
+    assert entries[2].kind == .CommitV2
+
+    // Verify index entries match offsets and lengths
+    let idx_buf = std.bytes.Bytes.new()
+    let idx0 = IrminIndexEntry {
+        key: h_contents
+        offset: 0
+        length: e_contents.len().to_u32()
+        kind: .Contents
+    }
+    let idx1 = IrminIndexEntry {
+        key: h_inode
+        offset: e_contents.len()
+        length: e_inode.len().to_u32()
+        kind: .InodeV2Root
+    }
+    let idx2 = IrminIndexEntry {
+        key: h_commit
+        offset: e_contents.len() + e_inode.len()
+        length: e_commit.len().to_u32()
+        kind: .CommitV2
+    }
+    idx_buf.push_bytes(irmin_encode_index_entry(idx0).view_of())
+    idx_buf.push_bytes(irmin_encode_index_entry(idx1).view_of())
+    idx_buf.push_bytes(irmin_encode_index_entry(idx2).view_of())
+    let idx_vec = std.bytes.Bytes.into_vec(move idx_buf)
+
+    let scanned_idx = irmin_scan_index(idx_vec.view_of())?
+    assert scanned_idx.len() == 3
+    assert scanned_idx[0] == idx0
+    assert scanned_idx[1] == idx1
+    assert scanned_idx[2] == idx2
+}

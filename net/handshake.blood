@@ -330,6 +330,30 @@ pub fn observe_octra_mainnet_peer(
     let root_hex = std.enc.hex_32(ack.hello.best_root)
     write_stdout_line("{\"event\":\"handshake_ok\",\"chain_id\":\"${ack.hello.chain_id}\",\"proto_version\":${ack.hello.proto_version},\"node_addr\":\"${ack.hello.node_addr}\",\"best_epoch\":${ack.hello.best_epoch},\"best_root\":\"$root_hex\",\"sig_valid\":$sig_ok}")
 
+    // Maintain node_addr -> pubkey map for live Ed25519 signature verification of incoming frames.
+    let known_pubkeys: Map<str, [u8; 32]> = Map.new()
+    known_pubkeys.insert(ack.hello.node_addr.clone(), ack.hello.pubkey)
+    for i in 0..cfg.validators.len() {
+        let v = cfg.validators[i]
+        let pk_res: Option<[u8; 32]> = try {
+            let b = std.enc.base64_decode_vec(v.pubkey_b64, .Standard)?
+            if b.len() == 32 {
+                let pk: [u8; 32] = [0u8; 32]
+                for j in 0..32u64 {
+                    pk[j] = b[j]
+                }
+                .Some(pk)
+            } else {
+                .None
+            }
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if pk_res is .Some(pk) {
+            known_pubkeys.insert(v.address.clone(), pk)
+        }
+    }
+
     // Immediately request peer list on the live session.
     send_frame_tcp(fd, Frame { msg_type: MSG_GET_PEERS, payload: [] })?
 
@@ -343,9 +367,111 @@ pub fn observe_octra_mainnet_peer(
             send_frame_tcp(fd, Frame { msg_type: MSG_PONG, payload: f.payload })?
             write_stdout_line("{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"pong_sent\":true}")
         } else if f.msg_type == MSG_PEERS {
-            let r = OceReader.from_bytes(f.payload.view_of())
-            let peer_count = (r.get_u32() catch { OceError { .. } => 0u32 }).to_u64()
-            write_stdout_line("{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"peer_count\":$peer_count}")
+            let line = try {
+                let peers = mainnet_decode_peers(f.payload.view_of())?
+                let valid_sigs: u64 = 0
+                let sample = std.bytes.Bytes.new()
+                for i in 0..peers.len() {
+                    let p = peers[i]
+                    if mainnet_verify_peer_record(p) {
+                        valid_sigs += 1
+                        known_pubkeys.insert(p.node_addr.clone(), p.pubkey)
+                    }
+                    if i < 3 {
+                        if i > 0 {
+                            sample.push_str(",")
+                        }
+                        sample.push_str("\"${p.host}:${p.port}|${p.node_addr}\"")
+                    }
+                }
+                let sample_str = sample.to_str() catch { std.Malformed { .. } => "\"utf8_err\"" }
+                "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"peer_count\":${peers.len()},\"sigs_valid\":$valid_sigs,\"sample\":[$sample_str]}"
+            } catch {
+                OceError { msg } => "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"decode_error\":\"$msg\"}"
+            }
+            write_stdout_line(line)
+        } else if f.msg_type == MSG_PROFILE {
+            let line = try {
+                let prof = mainnet_decode_profile(f.payload.view_of())?
+                let ch = std.enc.hex_32(prof.config_hash)
+                let ok = mainnet_verify_profile(ack.hello.chain_id, ack.hello.node_id, ack.hello.pubkey, prof)
+                "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"epoch\":${prof.epoch},\"config_hash\":\"$ch\",\"sig_valid\":$ok}"
+            } catch {
+                OceError { msg } => "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"decode_error\":\"$msg\"}"
+            }
+            write_stdout_line(line)
+        } else if f.msg_type == MSG_TX_GOSSIP {
+            let line = try {
+                let tg = mainnet_decode_tx_gossip(f.payload.view_of())?
+                match tg {
+                    .Inv { hashes } => {
+                        let first = if hashes.len() > 0 { hashes[0].clone() } else { "" }
+                        "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"kind\":\"Inv\",\"count\":${hashes.len()},\"tx_hash\":\"$first\"}"
+                    }
+                    .Get { hashes } => {
+                        let first = if hashes.len() > 0 { hashes[0].clone() } else { "" }
+                        "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"kind\":\"Get\",\"count\":${hashes.len()},\"tx_hash\":\"$first\"}"
+                    }
+                    .Tx { tx_hash, tx_json } => {
+                        "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"kind\":\"Tx\",\"tx_hash\":\"$tx_hash\",\"json_bytes\":${tx_json.len()}}"
+                    }
+                }
+            } catch {
+                OceError { msg } => "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"decode_error\":\"$msg\"}"
+            }
+            write_stdout_line(line)
+        } else if f.msg_type == MSG_CONS_ROUND_SYNC {
+            let line = try {
+                let rs = mainnet_decode_round_sync(f.payload.view_of())?
+                let step_name = mainnet_round_step_name(rs.step)
+                let sig_str = match known_pubkeys.lookup(rs.validator) {
+                    .Some(pk) => if mainnet_verify_round_sync(rs, pk) { "true" } else { "false" }
+                    .None => "null"
+                }
+                "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"epoch_id\":${rs.epoch_id},\"round\":${rs.round},\"step\":\"$step_name\",\"request\":${rs.request},\"validator\":\"${rs.validator}\",\"sig_valid\":$sig_str}"
+            } catch {
+                OceError { msg } => "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"decode_error\":\"$msg\"}"
+            }
+            write_stdout_line(line)
+        } else if f.msg_type == MSG_CONS_VOTE {
+            let line = try {
+                let v = mainnet_decode_vote(f.payload.view_of())?
+                let vt = mainnet_vote_type_name(v.vote_type)
+                let pid = std.enc.hex_32(v.proposal_id)
+                let sig_str = match known_pubkeys.lookup(v.validator) {
+                    .Some(pk) => if mainnet_verify_vote(v, pk) { "true" } else { "false" }
+                    .None => "null"
+                }
+                "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"epoch_id\":${v.epoch_id},\"round\":${v.round},\"vote_type\":\"$vt\",\"proposal_id\":\"$pid\",\"validator\":\"${v.validator}\",\"sig_valid\":$sig_str}"
+            } catch {
+                OceError { msg } => "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"decode_error\":\"$msg\"}"
+            }
+            write_stdout_line(line)
+        } else if f.msg_type == MSG_CONS_PROPOSE {
+            let line = try {
+                let p = mainnet_decode_propose_summary(f.payload.view_of())?
+                "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"epoch_id\":${p.epoch_id},\"round\":${p.round},\"tx_count\":${p.tx_count},\"proposer\":\"${p.proposer}\"}"
+            } catch {
+                OceError { msg } => "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"decode_error\":\"$msg\"}"
+            }
+            write_stdout_line(line)
+        } else if f.msg_type == MSG_CONS_FINALIZE {
+            let line = try {
+                let fin_s = mainnet_decode_finalize_summary(f.payload.view_of())?
+                let pid = std.enc.hex_32(fin_s.proposal_id)
+                "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"epoch_id\":${fin_s.epoch_id},\"commit_round\":${fin_s.commit_round},\"precommits\":${fin_s.precommit_count},\"proposal_id\":\"$pid\"}"
+            } catch {
+                OceError { msg } => "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"decode_error\":\"$msg\"}"
+            }
+            write_stdout_line(line)
+        } else if f.msg_type == MSG_EPOCH_BROADCAST {
+            let line = try {
+                let eb = mainnet_decode_epoch_broadcast(f.payload.view_of())?
+                "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"epoch_id\":${eb.epoch_id},\"confirmed_count\":${eb.confirmed_count},\"producer\":\"${eb.producer}\",\"root\":\"${eb.root}\"}"
+            } catch {
+                OceError { msg } => "{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n,\"decode_error\":\"$msg\"}"
+            }
+            write_stdout_line(line)
         } else {
             write_stdout_line("{\"seq\":$seq,\"msg_type\":${f.msg_type},\"name\":\"$name\",\"bytes\":$n}")
         }

@@ -1,0 +1,432 @@
+// Exact 1:1 Octra mainnet Account_pack & Gear-hash Blob_chunk encoder/decoder.
+
+pub const ACCOUNT_PACK_HFHE_PREFIX: str = "hfhe_v1|"
+pub const ACCOUNT_PACK_MIN_CHUNK: u64 = 4096
+pub const ACCOUNT_PACK_MAX_CHUNK: u64 = 65536
+pub const ACCOUNT_PACK_GEAR_MASK: u64 = 0x3fff
+pub const ACCOUNT_PACK_GEAR_CONST: u64 = 0x5851f42d4c957f2d
+
+pub struct AccountPackError {
+    pub msg: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccountPackForm {
+    Hfhe
+    Text
+}
+
+@derive(Eq, Show)
+pub struct AccountPackPart {
+    pub id: str
+    pub raw: Vec<u8>
+}
+
+pub struct AccountPackCut {
+    pub id: str
+    pub size: u64
+    pub parts: Vec<AccountPackPart>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AccountPackAccount {
+    pub balance: str
+    pub nonce: u64
+    pub public_key: Option<str>
+    pub encrypted_balance: Option<str>
+    pub decrypt_allowance: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AccountPackEarlyJson {
+    pub balance: str
+    pub nonce: u64
+    pub public_key: Option<str>
+    pub encrypted_balance: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AccountPackPartsJson {
+    pub layout: str
+    pub balance: str
+    pub nonce: u64
+    pub public_key: Option<str>
+    pub cipher_id: str
+    pub decrypt_allowance: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AccountPackMetaWire {
+    pub form: str
+    pub size: u64
+    pub id: str
+    pub blob: str
+    pub parts: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct AccountPackMeta {
+    pub form: AccountPackForm
+    pub size: u64
+    pub id: str
+    pub blob: str
+    pub parts: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum AccountPackData {
+    Old(AccountPackAccount)
+    Parts(AccountPackAccount, str)
+}
+
+pub struct AccountPackImage {
+    pub data: str
+    pub meta: Option<str>
+    pub parts: Vec<AccountPackPart>
+    pub id: Option<str>
+}
+
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hash_tagged(tag: str, raw: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(tag.len() + 1 + raw.len())
+    b.push_str(tag)
+    b.push_byte(0u8)
+    b.push_bytes(raw)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+pub fn account_pack_part_id(raw: [u8]) -> str {
+    hash_tagged("octra.account.part", raw)
+}
+
+pub fn account_pack_blob_id(raw: [u8]) -> str {
+    hash_tagged("octra.account.blob", raw)
+}
+
+pub fn account_pack_form_key(form: AccountPackForm) -> str {
+    match form {
+        .Hfhe => "hfhe"
+        .Text => "text"
+    }
+}
+
+pub fn account_pack_cipher_id(form: AccountPackForm, raw: [u8]) -> str {
+    let fk = account_pack_form_key(form)
+    let b = std.bytes.Bytes.with_capacity(20 + 1 + fk.len() + 1 + raw.len())
+    b.push_str("octra.account.cipher")
+    b.push_byte(0u8)
+    b.push_str(fk)
+    b.push_byte(0u8)
+    b.push_bytes(raw)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+pub fn account_pack_count_ok(size: u64, count: u64) -> bool {
+    if size == 0 {
+        count == 0
+    } else {
+        count > 0 && count <= 1 + ((size - 1) / ACCOUNT_PACK_MIN_CHUNK)
+    }
+}
+
+@overflow(wrap)
+priv fn gear_mix(byte: u8) -> u64 {
+    let value = (byte.to_u64() + 1) * ACCOUNT_PACK_GEAR_CONST
+    value ^ (value >> 29)
+}
+
+@overflow(wrap)
+priv fn gear_step(state: u64, byte: u8) -> u64 {
+    (state << 1) + gear_mix(byte)
+}
+
+pub fn account_pack_cut_blob(raw: [u8]) -> AccountPackCut {
+    let len = raw.len()
+    let parts: Vec<AccountPackPart> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    let state: u64 = 0
+    while pos < len {
+        state = gear_step(state, raw[pos])
+        let size = pos - start + 1
+        if size >= ACCOUNT_PACK_MIN_CHUNK
+            && ((state & ACCOUNT_PACK_GEAR_MASK) == 0 || size >= ACCOUNT_PACK_MAX_CHUNK)
+        {
+            let slice = raw[start..pos + 1]
+            let piece: Vec<u8> = Vec.with_capacity(slice.len())
+            for k in 0..slice.len() {
+                piece.push(slice[k])
+            }
+            let pid = account_pack_part_id(piece.view_of())
+            parts.push(AccountPackPart { id: pid, raw: move piece })
+            start = pos + 1
+            state = 0
+        }
+        pos += 1
+    }
+    if start < len {
+        let slice = raw[start..len]
+        let piece: Vec<u8> = Vec.with_capacity(slice.len())
+        for k in 0..slice.len() {
+            piece.push(slice[k])
+        }
+        let pid = account_pack_part_id(piece.view_of())
+        parts.push(AccountPackPart { id: pid, raw: move piece })
+    }
+    AccountPackCut {
+        id: account_pack_blob_id(raw)
+        size: len
+        parts: move parts
+    }
+}
+
+priv fn piece_ok(final_piece: bool, raw: [u8]) -> bool {
+    let len = raw.len()
+    if len == 0 {
+        return false
+    }
+    let pos: u64 = 0
+    let state: u64 = 0
+    while pos < len {
+        state = gear_step(state, raw[pos])
+        let size = pos + 1
+        let stop = size >= ACCOUNT_PACK_MIN_CHUNK
+            && ((state & ACCOUNT_PACK_GEAR_MASK) == 0 || size >= ACCOUNT_PACK_MAX_CHUNK)
+        if stop {
+            return pos + 1 == len
+        }
+        if pos + 1 == len {
+            return final_piece
+        }
+        pos += 1
+    }
+    false
+}
+
+pub fn account_pack_join_blob(
+    expected_id: str,
+    expected_size: u64,
+    parts: Vec<AccountPackPart>,
+) -> Vec<u8> fails { AccountPackError } {
+    if !account_pack_count_ok(expected_size, parts.len()) {
+        fail AccountPackError { msg: "blob part count differs" }
+    }
+    let acc = std.bytes.Bytes.new()
+    let total: u64 = 0
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let actual_pid = account_pack_part_id(p.raw.view_of())
+        if actual_pid != p.id {
+            fail AccountPackError { msg: "blob part id differs" }
+        }
+        let plen = p.raw.len()
+        if plen > expected_size - total {
+            fail AccountPackError { msg: "blob parts exceed size" }
+        }
+        total += plen
+        let is_final = (i + 1 == parts.len()) && (total == expected_size)
+        if !piece_ok(is_final, p.raw.view_of()) {
+            fail AccountPackError { msg: "blob part split differs" }
+        }
+        acc.push_bytes(p.raw.view_of())
+    }
+    if total != expected_size {
+        fail AccountPackError { msg: "blob size differs" }
+    }
+    let joined = std.bytes.Bytes.into_vec(move acc)
+    if account_pack_blob_id(joined.view_of()) != expected_id {
+        fail AccountPackError { msg: "blob id differs" }
+    }
+    joined
+}
+
+priv fn split_cipher_source(cipher: str) -> (AccountPackForm, Vec<u8>) {
+    let plen = ACCOUNT_PACK_HFHE_PREFIX.len()
+    if cipher.len() > plen && cipher.starts_with(ACCOUNT_PACK_HFHE_PREFIX) {
+        let encoded = cipher[plen..cipher.len()].clone()
+        let decoded: Option<Vec<u8>> = try {
+            let raw = std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)?
+            let roundtrip = "$ACCOUNT_PACK_HFHE_PREFIX${std.enc.base64_str(raw.view_of(), .Standard)}"
+            if roundtrip == cipher {
+                .Some(move raw)
+            } else {
+                .None
+            }
+        } catch { std.Malformed { .. } => .None }
+        match decoded {
+            .Some(raw) => (.Hfhe, move raw)
+            .None => (.Text, std.bytes.of_str(cipher))
+        }
+    } else {
+        (.Text, std.bytes.of_str(cipher))
+    }
+}
+
+pub fn account_pack_encode_image(account: AccountPackAccount) -> AccountPackImage {
+    match account.encrypted_balance {
+        .None => AccountPackImage {
+            data: std.json.encode(account)
+            meta: .None
+            parts: []
+            id: .None
+        }
+        .Some(cipher) => {
+            let (form, raw) = split_cipher_source(cipher)
+            let cut = account_pack_cut_blob(raw.view_of())
+            let cid = account_pack_cipher_id(form, raw.view_of())
+            let part_ids: Vec<str> = Vec.with_capacity(cut.parts.len())
+            for i in 0..cut.parts.len() {
+                part_ids.push(cut.parts[i].id.clone())
+            }
+            let meta_wire = AccountPackMetaWire {
+                form: account_pack_form_key(form)
+                size: cut.size
+                id: cid.clone()
+                blob: cut.id
+                parts: move part_ids
+            }
+            let parts_wire = AccountPackPartsJson {
+                layout: "parts"
+                balance: account.balance.clone()
+                nonce: account.nonce
+                public_key: account.public_key.clone()
+                cipher_id: cid.clone()
+                decrypt_allowance: account.decrypt_allowance.clone()
+            }
+            AccountPackImage {
+                data: std.json.encode(parts_wire)
+                meta: .Some(std.json.encode(meta_wire))
+                parts: move cut.parts
+                id: .Some(cid)
+            }
+        }
+    }
+}
+
+pub fn account_pack_decode_data(raw: str) -> AccountPackData fails { AccountPackError } {
+    if raw.contains("\"layout\"") {
+        let p = std.json.decode<AccountPackPartsJson>(raw) catch {
+            std.json.Bad { .. } => fail AccountPackError { msg: "account part fields differ" }
+        }
+        if p.layout != "parts" {
+            fail AccountPackError { msg: "account layout differs" }
+        }
+        if !is_hex64(p.cipher_id) {
+            fail AccountPackError { msg: "account cipher_id differs" }
+        }
+        return .Parts(AccountPackAccount {
+            balance: p.balance
+            nonce: p.nonce
+            public_key: p.public_key
+            encrypted_balance: .None
+            decrypt_allowance: p.decrypt_allowance
+        }, p.cipher_id)
+    }
+    if raw.contains("\"decrypt_allowance\"") {
+        let acc = std.json.decode<AccountPackAccount>(raw) catch {
+            std.json.Bad { .. } => fail AccountPackError { msg: "account fields differ" }
+        }
+        return .Old(move acc)
+    }
+    let early = std.json.decode<AccountPackEarlyJson>(raw) catch {
+        std.json.Bad { .. } => fail AccountPackError { msg: "account fields differ" }
+    }
+    .Old(AccountPackAccount {
+        balance: early.balance
+        nonce: early.nonce
+        public_key: early.public_key
+        encrypted_balance: early.encrypted_balance
+        decrypt_allowance: "0"
+    })
+}
+
+pub fn account_pack_decode_meta(raw: str) -> AccountPackMeta fails { AccountPackError } {
+    let w = std.json.decode<AccountPackMetaWire>(raw) catch {
+        std.json.Bad { .. } => fail AccountPackError { msg: "account cipher value is not json" }
+    }
+    let form = if w.form == "hfhe" {
+        AccountPackForm.Hfhe
+    } else if w.form == "text" {
+        AccountPackForm.Text
+    } else {
+        fail AccountPackError { msg: "account cipher form differs" }
+    }
+    if !is_hex64(w.id) {
+        fail AccountPackError { msg: "account cipher id differs" }
+    }
+    if !is_hex64(w.blob) {
+        fail AccountPackError { msg: "account blob id differs" }
+    }
+    for i in 0..w.parts.len() {
+        if !is_hex64(w.parts[i]) {
+            fail AccountPackError { msg: "account part id differs" }
+        }
+    }
+    if !account_pack_count_ok(w.size, w.parts.len()) {
+        fail AccountPackError { msg: "account part count differs" }
+    }
+    AccountPackMeta {
+        form
+        size: w.size
+        id: w.id
+        blob: w.blob
+        parts: move w.parts
+    }
+}
+
+pub fn account_pack_restore(
+    data: AccountPackData,
+    meta_raw: Option<str>,
+    parts_map: Map<str, Vec<u8>>,
+) -> AccountPackAccount fails { AccountPackError } {
+    match data {
+        .Old(acc) => acc.clone()
+        .Parts(acc, expected_cid) => {
+            let .Some(mraw) = meta_raw else {
+                fail AccountPackError { msg: "account cipher meta is missing" }
+            }
+            let meta = account_pack_decode_meta(mraw)?
+            if meta.id != expected_cid {
+                fail AccountPackError { msg: "account cipher id mismatches meta" }
+            }
+            let gathered: Vec<AccountPackPart> = Vec.with_capacity(meta.parts.len())
+            for i in 0..meta.parts.len() {
+                let pid = meta.parts[i]
+                let .Some(blob) = parts_map.lookup(pid) else {
+                    fail AccountPackError { msg: "account cipher part is missing" }
+                }
+                gathered.push(AccountPackPart { id: pid.clone(), raw: move blob })
+            }
+            let raw = account_pack_join_blob(meta.blob, meta.size, gathered)?
+            if account_pack_cipher_id(meta.form, raw.view_of()) != meta.id {
+                fail AccountPackError { msg: "account cipher id differs" }
+            }
+            let cipher = match meta.form {
+                .Hfhe => "$ACCOUNT_PACK_HFHE_PREFIX${std.enc.base64_str(raw.view_of(), .Standard)}"
+                .Text => std.text.from_utf8_slice(raw.view_of()) catch {
+                    std.Malformed { .. } => fail AccountPackError { msg: "account text cipher is not utf-8" }
+                }
+            }
+            AccountPackAccount {
+                balance: acc.balance.clone()
+                nonce: acc.nonce
+                public_key: acc.public_key.clone()
+                encrypted_balance: .Some(cipher)
+                decrypt_allowance: acc.decrypt_allowance.clone()
+            }
+        }
+    }
+}

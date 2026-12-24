@@ -1,0 +1,300 @@
+// Exact 1:1 Octra mainnet OEPL v2 epochlog and OTXL v1 binary txlog readers & writers.
+
+pub const OEPL_MAGIC: str = "OEPL"
+pub const OEPL_VERSION: u16 = 2
+pub const OEPL_HEADER_SIZE: u64 = 16
+pub const OEPL_MAX_RECORD_LEN: u64 = 16777216
+
+pub const TXLOG_BIN_MAGIC: str = "OTXL"
+pub const TXLOG_BIN_VERSION: u16 = 1
+pub const TXLOG_BIN_HEADER_SIZE: u64 = 16
+pub const TXLOG_BIN_MAX_RECORD_LEN: u64 = 128000000
+
+pub struct OeplError {
+    pub msg: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OeplRewardRecipient {
+    pub address: str
+    pub role: str
+    pub amount: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OeplEpochHeader {
+    pub id: u64
+    pub state_root: str
+    pub prev_state_root: str
+    pub parent_commit: str
+    pub start_txid: str
+    pub tx_count: u64
+    pub finalized_by: str
+    pub finalized_at: f64
+    pub creator_addr: str
+    pub commit_round: u64
+    pub fees_total: str
+    pub fees_burned: str
+    pub coins_burned: str
+    pub base_reward: str
+    pub total_reward: str
+    pub proposer_reward: str
+    pub validator_reward_each: str
+    pub reward_recipients: Vec<OeplRewardRecipient>
+}
+
+pub struct OeplRecord {
+    pub offset: u64
+    pub length: u64
+    pub payload: str
+    pub header: OeplEpochHeader
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+pub fn oepl_checksum(payload: [u8]) -> [u8; 4] {
+    let d = std.crypto.sha256(payload)
+    [d[0], d[1], d[2], d[3]]
+}
+
+pub fn oepl_write_header(mut out: std.bytes.Bytes) {
+    out.push_str(OEPL_MAGIC)
+    out.push_u16_le(OEPL_VERSION)
+    for _ in 0..10 {
+        out.push_byte(0u8)
+    }
+}
+
+pub fn oepl_validate_header(data: [u8]) -> u16 fails { OeplError } {
+    if data.len() < OEPL_HEADER_SIZE {
+        fail OeplError { msg: "epochlog header is truncated" }
+    }
+    if data[0] != 79u8 || data[1] != 69u8 || data[2] != 80u8 || data[3] != 76u8 {
+        fail OeplError { msg: "epochlog header marker is invalid" }
+    }
+    let ver = read_u16_le(data, 4)
+    if ver != 1u16 && ver != OEPL_VERSION {
+        fail OeplError { msg: "epochlog header format is invalid: $ver" }
+    }
+    ver
+}
+
+pub fn oepl_append_record(mut out: std.bytes.Bytes, payload: str) {
+    let raw = std.bytes.of_str(payload)
+    let record_len = (raw.len() + 4).to_u32()
+    let chk = oepl_checksum(raw.view_of())
+    out.push_u32_le(record_len)
+    out.push_bytes(raw.view_of())
+    out.push_bytes(chk)
+}
+
+pub fn oepl_encode_log(headers: Vec<OeplEpochHeader>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    oepl_write_header(mut out)
+    for i in 0..headers.len() {
+        let json = std.json.encode(headers[i])
+        oepl_append_record(mut out, json)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn oepl_read_records(data: [u8]) -> Vec<OeplRecord> fails { OeplError } {
+    let _ = oepl_validate_header(data)?
+    let out: Vec<OeplRecord> = []
+    let pos: u64 = OEPL_HEADER_SIZE
+    let total = data.len()
+    while pos < total {
+        if total - pos < 4 {
+            fail OeplError { msg: "epochlog record prefix is truncated: offset = $pos" }
+        }
+        let record_len = read_u32_le(data, pos).to_u64()
+        let remaining = total - pos - 4
+        if record_len < 4 || record_len > OEPL_MAX_RECORD_LEN || record_len > remaining {
+            fail OeplError { msg: "epochlog record length is invalid: offset = $pos length = $record_len" }
+        }
+        let payload_len = record_len - 4
+        let payload_start = pos + 4
+        let payload_end = payload_start + payload_len
+        let payload_slice = data[payload_start..payload_end]
+        let expected = oepl_checksum(payload_slice)
+        if data[payload_end] != expected[0]
+            || data[payload_end + 1] != expected[1]
+            || data[payload_end + 2] != expected[2]
+            || data[payload_end + 3] != expected[3]
+        {
+            fail OeplError { msg: "epochlog checksum mismatch: offset = $pos" }
+        }
+        let payload_str = std.text.from_utf8_slice(payload_slice) catch {
+            std.Malformed { .. } => fail OeplError { msg: "epochlog payload is invalid utf-8: offset = $pos" }
+        }
+        let header = std.json.decode<OeplEpochHeader>(payload_str) catch {
+            std.json.Bad { .. } => fail OeplError { msg: "epochlog payload is invalid json: offset = $pos" }
+        }
+        out.push(OeplRecord {
+            offset: pos
+            length: record_len
+            payload: payload_str
+            header: move header
+        })
+        pos = pos + 4 + record_len
+    }
+    out
+}
+
+pub fn oepl_write_file(path: str, headers: Vec<OeplEpochHeader>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = oepl_encode_log(headers)
+    std.sys.Fs.write(path, encoded)?
+}
+
+pub fn oepl_read_file(path: str) -> Vec<OeplRecord> needs { std.sys.Fs } fails { std.sys.IoError, OeplError } {
+    let data = std.sys.Fs.read(path)?
+    oepl_read_records(data.view_of())?
+}
+
+// --- OTXL v1 binary txlog format (lite_node_mainnet/lib/core/txlog.ml) ---
+
+pub struct TxlogBinError {
+    pub msg: str
+}
+
+@derive(Eq, Show)
+pub struct TxlogBinRecord {
+    pub segment: u32
+    pub offset: u64
+    pub length: u64
+    pub epoch: u32
+    pub payload: str
+}
+
+pub fn txlog_bin_checksum(epoch_id: u32, payload: [u8]) -> [u8; 4] {
+    let buf = std.bytes.Bytes.with_capacity(4 + payload.len())
+    buf.push_u32_le(epoch_id)
+    buf.push_bytes(payload)
+    let d = std.crypto.sha256(buf.view_of())
+    [d[0], d[1], d[2], d[3]]
+}
+
+pub fn txlog_bin_write_header(mut out: std.bytes.Bytes, seg_id: u32) {
+    out.push_str(TXLOG_BIN_MAGIC)
+    out.push_u16_le(TXLOG_BIN_VERSION)
+    out.push_u32_le(seg_id)
+    for _ in 0..6 {
+        out.push_byte(0u8)
+    }
+}
+
+pub fn txlog_bin_validate_header(data: [u8]) -> u32 fails { TxlogBinError } {
+    if data.len() < TXLOG_BIN_HEADER_SIZE {
+        fail TxlogBinError { msg: "txlog header is truncated" }
+    }
+    if data[0] != 79u8 || data[1] != 84u8 || data[2] != 88u8 || data[3] != 76u8 {
+        fail TxlogBinError { msg: "txlog header marker is invalid" }
+    }
+    let ver = read_u16_le(data, 4)
+    if ver != TXLOG_BIN_VERSION {
+        fail TxlogBinError { msg: "txlog header format is invalid: $ver" }
+    }
+    read_u32_le(data, 6)
+}
+
+pub fn txlog_bin_append_record(mut out: std.bytes.Bytes, epoch_id: u32, payload: str) {
+    let raw = std.bytes.of_str(payload)
+    let record_len = (4 + raw.len() + 4).to_u32()
+    let chk = txlog_bin_checksum(epoch_id, raw.view_of())
+    out.push_u32_le(record_len)
+    out.push_u32_le(epoch_id)
+    out.push_bytes(raw.view_of())
+    out.push_bytes(chk)
+}
+
+pub fn txlog_bin_read_at(
+    data: [u8],
+    expected_seg: u32,
+    offset: u64,
+    expected_len: u64,
+) -> TxlogBinRecord fails { TxlogBinError } {
+    let seg_id = txlog_bin_validate_header(data)?
+    if seg_id != expected_seg {
+        fail TxlogBinError { msg: "txlog header segment mismatch" }
+    }
+    let total = data.len()
+    if offset < TXLOG_BIN_HEADER_SIZE || offset > total || total - offset < 4 {
+        fail TxlogBinError { msg: "txlog record prefix is truncated: offset = $offset" }
+    }
+    let length = read_u32_le(data, offset).to_u64()
+    if expected_len > 0 && length != expected_len {
+        fail TxlogBinError { msg: "txlog record_len mismatch" }
+    }
+    let remaining = total - offset - 4
+    if length < 8 || length > TXLOG_BIN_MAX_RECORD_LEN || length > remaining {
+        fail TxlogBinError { msg: "txlog record length is invalid: offset = $offset length = $length" }
+    }
+    let epoch = read_u32_le(data, offset + 4)
+    let payload_len = length - 8
+    let payload_start = offset + 8
+    let payload_end = payload_start + payload_len
+    let payload_slice = data[payload_start..payload_end]
+    let expected = txlog_bin_checksum(epoch, payload_slice)
+    if data[payload_end] != expected[0]
+        || data[payload_end + 1] != expected[1]
+        || data[payload_end + 2] != expected[2]
+        || data[payload_end + 3] != expected[3]
+    {
+        fail TxlogBinError { msg: "txlog checksum mismatch: offset = $offset" }
+    }
+    let payload = std.text.from_utf8_slice(payload_slice) catch {
+        std.Malformed { .. } => fail TxlogBinError { msg: "txlog payload is invalid utf-8" }
+    }
+    TxlogBinRecord {
+        segment: seg_id
+        offset
+        length
+        epoch
+        payload
+    }
+}
+
+pub fn txlog_bin_read_records(data: [u8], expected_seg: u32) -> Vec<TxlogBinRecord> fails { TxlogBinError } {
+    let seg_id = txlog_bin_validate_header(data)?
+    if seg_id != expected_seg {
+        fail TxlogBinError { msg: "txlog header segment mismatch" }
+    }
+    let out: Vec<TxlogBinRecord> = []
+    let pos: u64 = TXLOG_BIN_HEADER_SIZE
+    let total = data.len()
+    while pos < total {
+        let rec = txlog_bin_read_at(data, expected_seg, pos, 0)?
+        let step = 4 + rec.length
+        out.push(move rec)
+        pos += step
+    }
+    out
+}
+
+pub fn txlog_bin_write_file(
+    path: str,
+    seg_id: u32,
+    records: Vec<(u32, str)>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    txlog_bin_write_header(mut out, seg_id)
+    for i in 0..records.len() {
+        let (ep, pl) = records[i]
+        txlog_bin_append_record(mut out, ep, pl)
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+pub fn txlog_bin_read_file(path: str, expected_seg: u32) -> Vec<TxlogBinRecord> needs { std.sys.Fs } fails { std.sys.IoError, TxlogBinError } {
+    let data = std.sys.Fs.read(path)?
+    txlog_bin_read_records(data.view_of(), expected_seg)?
+}

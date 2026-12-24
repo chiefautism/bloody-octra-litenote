@@ -1,0 +1,111 @@
+// Tests for Octra mainnet schema_version=3 HEAD.json, ready_roots, opening_parents, and ledger.dat.
+
+priv fn live_mainnet_head_file_json() -> str {
+    "{\"schema_version\":3,\"generation\":2876612,\"epoch_id\":2876612,\"state_root\":\"d55efc431ee568bc55416dd613061dc2304d8b7a2e835ff98637aa5a6c7e3a7f\",\"ledger_state_root\":\"df07399f4a7fc617e123e06563606722e239b85d9d9439c9d1732d08a2990a6a22dff16968d8d56d14c503ddc7702f55f191964fee6297cbceda4f2b87d910af\",\"irmin_commit\":null,\"txid_hi\":\"173310146\",\"txlog_seg\":0,\"txlog_off\":16,\"epochlog_off\":16,\"commit_id\":\"bd0c1b63128f6264591f0e07ec5db1412e18e4470682b59026746de92b5dedb2\",\"ts\":1798152401.02563,\"quorum_cert_hash\":\"bd0c1b63128f6264591f0e07ec5db1412e18e4470682b59026746de92b5dedb2\",\"epoch_index_hash\":\"8cc0bd19931a19b8455fedc4385b7f226e0beed21e8ae10afa227ef6322cbd57\",\"epoch_index_root\":\"9ce12e364f557a95611f62a4a5bddc417823ef577a40d4a531af9a1033d83c37\"}"
+}
+
+test "ledger_dat_parse_head decodes real mainnet schema_version=3 HEAD.json" {
+    let head = ledger_dat_parse_head(live_mainnet_head_file_json())?
+    assert head.schema_version == 3
+    assert head.epoch_id == 2876612
+    assert head.generation == 2876612
+    assert head.state_root == "d55efc431ee568bc55416dd613061dc2304d8b7a2e835ff98637aa5a6c7e3a7f"
+    assert head.irmin_commit.is_none()
+    assert head.txid_hi == "173310146"
+    assert head.txlog_seg == .Some(0)
+    assert head.txlog_off == .Some(16)
+    assert head.epochlog_off == .Some(16)
+    assert head.epoch_index_hash.is_some()
+    assert head.epoch_index_root.is_some()
+
+    // Reject unsupported schema_version
+    let bad = try {
+        let _ = ledger_dat_parse_head("{\"schema_version\":99,\"generation\":1,\"epoch_id\":1,\"state_root\":\"aa\",\"ledger_state_root\":null,\"irmin_commit\":null,\"txid_hi\":\"0\",\"txlog_seg\":null,\"txlog_off\":null,\"epochlog_off\":null,\"commit_id\":\"bb\",\"ts\":1.0,\"quorum_cert_hash\":null,\"epoch_index_hash\":null,\"epoch_index_root\":null}")?
+        true
+    } catch { LedgerDatError { .. } => false }
+    assert !bad
+}
+
+test "ledger_dat Full64 and Refs roundtrip and ordering enforcement" {
+    let recs: Vec<LedgerDatRecord> = [
+        .Node(["accounts"]),
+        .Value {
+            path: ["accounts", "octAlice"]
+            value: std.bytes.of_str("{\"balance\":\"1000\",\"nonce\":1}")
+        },
+        .Value {
+            path: ["accounts", "octBob"]
+            value: std.bytes.of_str("{\"balance\":\"2000\",\"nonce\":2}")
+        },
+    ]
+    let raw = ledger_dat_encode_image(.Full64, recs)
+    let (enc, decoded, eof) = ledger_dat_scan_prefix(raw.view_of(), 0)?
+    assert enc == .Full64
+    assert eof
+    assert decoded.len() == 3
+    assert decoded[0] == recs[0]
+    assert decoded[1] == recs[1]
+    assert decoded[2] == recs[2]
+
+    // Refs format with Ref and Finish records
+    let refs_recs: Vec<LedgerDatRecord> = [
+        .Node(["a"]),
+        .Value { path: ["a", "1"], value: std.bytes.of_str("v1") },
+        .Finish { path: ["a"], hash: "deadbeef" },
+        .Ref { path: ["b"], ref_kind: 1u8, id: 1, hash: "deadbeef" },
+    ]
+    let refs_raw = ledger_dat_encode_image(.Refs, refs_recs)
+    let (enc2, dec2, eof2) = ledger_dat_scan_prefix(refs_raw.view_of(), 0)?
+    assert enc2 == .Refs
+    assert eof2
+    assert dec2.len() == 4
+
+    // Out-of-order paths must be rejected
+    let unordered = ledger_dat_encode_image(.Full64, [
+        .Node(["z"]),
+        .Node(["a"]),
+    ])
+    let order_ok = try {
+        let _ = ledger_dat_scan_prefix(unordered.view_of(), 0)?
+        true
+    } catch { LedgerDatError { .. } => false }
+    assert !order_ok
+}
+
+test "decode live mainnet HEAD.json, ready_roots, opening_parents, and ledger.dat chunk 0 if present" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("/tmp/mainnet_snap_probe/HEAD.json")? {
+            let head_raw = std.sys.Fs.read_text("/tmp/mainnet_snap_probe/HEAD.json")?
+            let head = ledger_dat_parse_head(head_raw)?
+            assert head.schema_version == 3
+            assert head.epoch_id == 2876612
+
+            let sr_raw = std.sys.Fs.read_text("/tmp/mainnet_snap_probe/state_root")?
+            assert sr_raw.trim() == head.state_root
+        }
+        if std.sys.Fs.exists("/tmp/mainnet_snap_probe/ready_roots")? {
+            let rr_bytes = std.sys.Fs.read("/tmp/mainnet_snap_probe/ready_roots")?
+            let rr = ledger_dat_parse_ready_roots(rr_bytes.view_of())?
+            assert rr.len() == 64
+            assert rr[0].chain_id == "octra-mainnet"
+            assert rr[0].epoch_id == 2876611
+            assert rr[63].epoch_id == 2876548
+        }
+        if std.sys.Fs.exists("/tmp/mainnet_snap_probe/opening_parents.chunk0")? {
+            let op_bytes = std.sys.Fs.read("/tmp/mainnet_snap_probe/opening_parents.chunk0")?
+            let ops = ledger_dat_scan_opening_parents(op_bytes.view_of(), 10)?
+            assert ops.len() == 10
+            assert ops[0].chain_id == "octra-mainnet"
+            assert ops[0].epoch_id == 2876546
+            assert ops[9].epoch_id == 2876537
+        }
+        if std.sys.Fs.exists("/tmp/mainnet_snap_probe/ledger.dat.chunk0")? {
+            let ld_bytes = std.sys.Fs.read("/tmp/mainnet_snap_probe/ledger.dat.chunk0")?
+            let (enc, recs, eof) = ledger_dat_scan_prefix(ld_bytes.view_of(), 16)?
+            assert enc == .Full64
+            assert !eof
+            assert recs.len() == 16
+            assert recs[0] == .Node(["accounts"])
+        }
+    }
+}

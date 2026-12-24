@@ -1,0 +1,731 @@
+// Exact OCE1 binary decoders/encoders for live Octra mainnet P2P frames.
+// Ported 1:1 from lite_node (mainnet branch):
+//   net/p2p_peer_record.ml, net/p2p_handshake.ml, net/p2p_tx_gossip.ml,
+//   lib/consensus/c_codec.ml, lib/consensus/c_hash.ml,
+//   node_runtime/consensus_epoch_apply_broadcast.ml.
+
+pub const MAINNET_PEER_RECORD_PROTO: u16 = 1u16
+pub const MAINNET_TX_GOSSIP_VERSION: u8 = 1u8
+pub const MAINNET_TX_GOSSIP_INV: u8 = 1u8
+pub const MAINNET_TX_GOSSIP_GET: u8 = 2u8
+pub const MAINNET_TX_GOSSIP_TX: u8 = 3u8
+pub const MAINNET_MAX_ROUND: u32 = 1000000u32
+
+priv fn mainnet_get_str_limited(mut r: OceReader, max: u64) -> str fails { OceError } {
+    let b = r.get_bytes_limited(max)?
+    std.text.from_utf8(b) catch {
+        std.Malformed { .. } => fail OceError { msg: "mainnet codec: invalid utf8 string" }
+    }
+}
+
+priv fn mainnet_get_sig64_prefixed(mut r: OceReader) -> [u8; 64] fails { OceError } {
+    let b = r.get_bytes_limited(64)?
+    if b.len() != 64 {
+        fail OceError { msg: "mainnet codec: bad signature length" }
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        out[i] = b[i]
+    }
+    out
+}
+
+priv fn mainnet_check_eof(r: OceReader) fails { OceError } {
+    if r.remaining() != 0 {
+        fail OceError { msg: "mainnet codec: trailing bytes" }
+    }
+}
+
+priv fn mainnet_is_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64u64 {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// --- MSG_PEERS (0x11): P2p_peer_record ---
+
+pub struct MainnetPeerRecord {
+    pub chain_id: str
+    pub node_id: str
+    pub node_addr: str
+    pub pubkey: [u8; 32]
+    pub binary_hash: [u8; 32]
+    pub config_hash: [u8; 32]
+    pub host: str
+    pub port: u16
+    pub features: Vec<str>
+    pub ts: u64
+    pub signature: [u8; 64]
+}
+
+pub fn mainnet_peer_record_sign_bytes(rec: MainnetPeerRecord) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_u16(MAINNET_PEER_RECORD_PROTO)
+    w.put_str(rec.chain_id)
+    w.put_str(rec.node_id)
+    w.put_str(rec.node_addr)
+    w.put_raw(rec.pubkey)
+    w.put_hash32(rec.binary_hash)
+    w.put_hash32(rec.config_hash)
+    w.put_str(rec.host)
+    w.put_u16(rec.port)
+    w.put_str_list(rec.features)
+    w.put_u64(rec.ts)
+    hash("octra:p2p_peer_record", w.as_bytes())
+}
+
+pub fn mainnet_verify_peer_record(rec: MainnetPeerRecord) -> bool {
+    if rec.node_id != hash_hex("octra:peer_identity", rec.pubkey) {
+        return false
+    }
+    if rec.port == 0u16 || rec.host.is_empty() {
+        return false
+    }
+    let msg = mainnet_peer_record_sign_bytes(rec)
+    match std.crypto.ed25519_verify_bytes(rec.pubkey, msg, rec.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+priv fn mainnet_put_peer_record(mut w: OceWriter, rec: MainnetPeerRecord) {
+    w.put_u16(MAINNET_PEER_RECORD_PROTO)
+    w.put_str(rec.chain_id)
+    w.put_str(rec.node_id)
+    w.put_str(rec.node_addr)
+    w.put_raw(rec.pubkey)
+    w.put_hash32(rec.binary_hash)
+    w.put_hash32(rec.config_hash)
+    w.put_str(rec.host)
+    w.put_u16(rec.port)
+    w.put_str_list(rec.features)
+    w.put_u64(rec.ts)
+    w.put_sig64(rec.signature)
+}
+
+priv fn mainnet_get_peer_record(mut r: OceReader) -> MainnetPeerRecord fails { OceError } {
+    let got_proto = r.get_u16()?
+    if got_proto != MAINNET_PEER_RECORD_PROTO {
+        fail OceError { msg: "peer record proto mismatch" }
+    }
+    let chain_id = mainnet_get_str_limited(mut r, 128)?
+    let node_id = mainnet_get_str_limited(mut r, 64)?
+    if node_id.len() != 64 {
+        fail OceError { msg: "peer record node_id length" }
+    }
+    let node_addr = mainnet_get_str_limited(mut r, 128)?
+    let pubkey = r.get_hash32()?
+    let binary_hash = r.get_hash32()?
+    let config_hash = r.get_hash32()?
+    let host = mainnet_get_str_limited(mut r, 255)?
+    let port = r.get_u16()?
+    let feat_count = r.get_u32()?.to_u64()
+    if feat_count > 32 {
+        fail OceError { msg: "peer record too many features" }
+    }
+    let features: Vec<str> = Vec.with_capacity(feat_count)
+    for _ in 0..feat_count {
+        features.push(mainnet_get_str_limited(mut r, 64)?)
+    }
+    let ts = r.get_u64()?
+    let signature = r.get_sig64()?
+    MainnetPeerRecord {
+        chain_id
+        node_id
+        node_addr
+        pubkey
+        binary_hash
+        config_hash
+        host
+        port
+        features
+        ts
+        signature
+    }
+}
+
+pub fn mainnet_encode_peers(records: Vec<MainnetPeerRecord>) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_u32(records.len().to_u32())
+    for i in 0..records.len() {
+        mainnet_put_peer_record(mut w, records[i])
+    }
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_decode_peers(raw: [u8]) -> Vec<MainnetPeerRecord> fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let count = r.get_u32()?.to_u64()
+    if count > 32 {
+        fail OceError { msg: "peer record list exceeds max 32" }
+    }
+    let out: Vec<MainnetPeerRecord> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(mainnet_get_peer_record(mut r)?)
+    }
+    mainnet_check_eof(r)?
+    out
+}
+
+// --- MSG_PROFILE (0x12): 104-byte profile announcement ---
+
+pub struct MainnetProfile {
+    pub epoch: u64
+    pub config_hash: [u8; 32]
+    pub signature: [u8; 64]
+}
+
+pub fn mainnet_profile_sign_bytes(chain_id: str, node_id: str, p: MainnetProfile) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(chain_id)
+    w.put_str(node_id)
+    w.put_u64(p.epoch)
+    w.put_hash32(p.config_hash)
+    hash("octra:p2p_profile", w.as_bytes())
+}
+
+pub fn mainnet_verify_profile(chain_id: str, node_id: str, pubkey: [u8; 32], p: MainnetProfile) -> bool {
+    if node_id.len() != 64 {
+        return false
+    }
+    let msg = mainnet_profile_sign_bytes(chain_id, node_id, p)
+    match std.crypto.ed25519_verify_bytes(pubkey, msg, p.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn mainnet_encode_profile(p: MainnetProfile) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_u64(p.epoch)
+    w.put_hash32(p.config_hash)
+    w.put_sig64(p.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_decode_profile(raw: [u8]) -> MainnetProfile fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let epoch = r.get_u64()?
+    let config_hash = r.get_hash32()?
+    let signature = r.get_sig64()?
+    mainnet_check_eof(r)?
+    MainnetProfile { epoch, config_hash, signature }
+}
+
+// --- MSG_TX_GOSSIP (0x20): P2p_tx_gossip (Inv / Get / Tx) ---
+
+pub enum MainnetTxGossip {
+    Inv { hashes: Vec<str> }
+    Get { hashes: Vec<str> }
+    Tx { tx_hash: str, tx_json: str }
+}
+
+pub fn mainnet_encode_tx_gossip(msg: MainnetTxGossip) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_u8(MAINNET_TX_GOSSIP_VERSION)
+    match msg {
+        .Inv { hashes } => {
+            w.put_u8(MAINNET_TX_GOSSIP_INV)
+            w.put_u16(hashes.len().to_u16())
+            for i in 0..hashes.len() {
+                w.put_str(hashes[i])
+            }
+        }
+        .Get { hashes } => {
+            w.put_u8(MAINNET_TX_GOSSIP_GET)
+            w.put_u16(hashes.len().to_u16())
+            for i in 0..hashes.len() {
+                w.put_str(hashes[i])
+            }
+        }
+        .Tx { tx_hash, tx_json } => {
+            w.put_u8(MAINNET_TX_GOSSIP_TX)
+            w.put_str(tx_hash)
+            w.put_str(tx_json)
+        }
+    }
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+priv fn mainnet_get_tx_hashes_u16(mut r: OceReader) -> Vec<str> fails { OceError } {
+    let n = r.get_u16()?.to_u64()
+    if n > 512 {
+        fail OceError { msg: "tx_gossip: too many hashes" }
+    }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let h = mainnet_get_str_limited(mut r, 64)?
+        if !mainnet_is_hex64(h) {
+            fail OceError { msg: "tx_gossip: bad hash" }
+        }
+        out.push(move h)
+    }
+    out
+}
+
+pub fn mainnet_decode_tx_gossip(raw: [u8]) -> MainnetTxGossip fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let v = r.get_u8()?
+    if v != MAINNET_TX_GOSSIP_VERSION {
+        fail OceError { msg: "tx_gossip: bad version" }
+    }
+    let kind = r.get_u8()?
+    if kind == MAINNET_TX_GOSSIP_INV {
+        let hashes = mainnet_get_tx_hashes_u16(mut r)?
+        mainnet_check_eof(r)?
+        return MainnetTxGossip.Inv { hashes }
+    }
+    if kind == MAINNET_TX_GOSSIP_GET {
+        let hashes = mainnet_get_tx_hashes_u16(mut r)?
+        mainnet_check_eof(r)?
+        return MainnetTxGossip.Get { hashes }
+    }
+    if kind == MAINNET_TX_GOSSIP_TX {
+        let tx_hash = mainnet_get_str_limited(mut r, 64)?
+        if !mainnet_is_hex64(tx_hash) {
+            fail OceError { msg: "tx_gossip: bad tx hash" }
+        }
+        let tx_json = mainnet_get_str_limited(mut r, 5000000)?
+        mainnet_check_eof(r)?
+        return MainnetTxGossip.Tx { tx_hash, tx_json }
+    }
+    fail OceError { msg: "tx_gossip: bad kind" }
+}
+
+// --- MSG_CONS_ROUND_SYNC (0x3e): C_codec.round_sync ---
+
+pub struct MainnetRoundSync {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub round: u32
+    pub step: u8
+    pub request: bool
+    pub validator: str
+    pub signature: [u8; 64]
+}
+
+pub fn mainnet_round_step_name(step: u8) -> str {
+    if step == 1u8 { return "Propose" }
+    if step == 2u8 { return "Prevote" }
+    if step == 3u8 { return "Precommit" }
+    "Unknown"
+}
+
+pub fn mainnet_round_sync_sign_bytes(s: MainnetRoundSync) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(s.chain_id)
+    w.put_u64(s.epoch_id)
+    w.put_u32(s.round)
+    w.put_u8(s.step)
+    w.put_bool(s.request)
+    w.put_str(s.validator)
+    hash("octra:round_sync", w.as_bytes())
+}
+
+pub fn mainnet_verify_round_sync(s: MainnetRoundSync, pubkey: [u8; 32]) -> bool {
+    let msg = mainnet_round_sync_sign_bytes(s)
+    match std.crypto.ed25519_verify_bytes(pubkey, msg, s.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn mainnet_encode_round_sync(s: MainnetRoundSync) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(s.chain_id)
+    w.put_u64(s.epoch_id)
+    w.put_u32(s.round)
+    w.put_u8(s.step)
+    w.put_bool(s.request)
+    w.put_str(s.validator)
+    w.put_bytes(s.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_decode_round_sync(raw: [u8]) -> MainnetRoundSync fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mainnet_get_str_limited(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    let round = r.get_u32()?
+    if round > MAINNET_MAX_ROUND {
+        fail OceError { msg: "round_sync: round out of range" }
+    }
+    let step = r.get_u8()?
+    if step < 1u8 || step > 3u8 {
+        fail OceError { msg: "round_sync: bad step" }
+    }
+    let request = r.get_bool()?
+    let validator = mainnet_get_str_limited(mut r, 128)?
+    let signature = mainnet_get_sig64_prefixed(mut r)?
+    mainnet_check_eof(r)?
+    MainnetRoundSync {
+        chain_id
+        epoch_id
+        round
+        step
+        request
+        validator
+        signature
+    }
+}
+
+// --- MSG_CONS_VOTE (0x31): C_codec.vote ---
+
+pub struct MainnetVote {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub round: u32
+    pub vote_type: u8
+    pub proposal_id: [u8; 32]
+    pub validator: str
+    pub signature: [u8; 64]
+}
+
+pub fn mainnet_vote_type_name(vote_type: u8) -> str {
+    if vote_type == 1u8 { return "Prevote" }
+    if vote_type == 2u8 { return "Precommit" }
+    "Unknown"
+}
+
+pub fn mainnet_vote_sign_bytes(v: MainnetVote) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(v.chain_id)
+    w.put_u64(v.epoch_id)
+    w.put_u32(v.round)
+    w.put_u8(v.vote_type)
+    w.put_hash32(v.proposal_id)
+    hash("octra:consensus:vote", w.as_bytes())
+}
+
+pub fn mainnet_verify_vote(v: MainnetVote, pubkey: [u8; 32]) -> bool {
+    let msg = mainnet_vote_sign_bytes(v)
+    match std.crypto.ed25519_verify_bytes(pubkey, msg, v.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn mainnet_encode_vote(v: MainnetVote) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(v.chain_id)
+    w.put_u64(v.epoch_id)
+    w.put_u32(v.round)
+    w.put_u8(v.vote_type)
+    w.put_hash32(v.proposal_id)
+    w.put_str(v.validator)
+    w.put_bytes(v.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_decode_vote(raw: [u8]) -> MainnetVote fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mainnet_get_str_limited(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    let round = r.get_u32()?
+    if round > MAINNET_MAX_ROUND {
+        fail OceError { msg: "vote: round out of range" }
+    }
+    let vote_type = r.get_u8()?
+    if vote_type != 1u8 && vote_type != 2u8 {
+        fail OceError { msg: "vote: bad vote_type" }
+    }
+    let proposal_id = r.get_hash32()?
+    let validator = mainnet_get_str_limited(mut r, 128)?
+    let signature = mainnet_get_sig64_prefixed(mut r)?
+    mainnet_check_eof(r)?
+    MainnetVote {
+        chain_id
+        epoch_id
+        round
+        vote_type
+        proposal_id
+        validator
+        signature
+    }
+}
+
+// --- Shared EpochHeader decoder for Propose & Finalize summaries ---
+
+pub struct MainnetHeaderSummary {
+    pub proto_version: u16
+    pub chain_id: str
+    pub epoch_id: u64
+    pub proposed_state_root: [u8; 32]
+    pub creator_addr: str
+    pub txid_hi: u64
+}
+
+priv fn mainnet_get_header_summary(mut r: OceReader) -> MainnetHeaderSummary fails { OceError } {
+    let proto_version = r.get_u16()?
+    if proto_version != 3u16 && proto_version != 4u16 {
+        fail OceError { msg: "header: unsupported proto_version" }
+    }
+    let chain_id = mainnet_get_str_limited(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    let _prev_state_root = r.get_hash32()?
+    let _tx_list_hash = r.get_hash32()?
+    let _receipt_root = r.get_hash32()?
+    let proposed_state_root = r.get_hash32()?
+    if proto_version == 4u16 {
+        let _parent_commit_hash = r.get_hash32()?
+    }
+    let creator_addr = mainnet_get_str_limited(mut r, 128)?
+    let txid_hi = r.get_u64()?
+    let _ts_bits = r.get_u64()?
+    MainnetHeaderSummary {
+        proto_version
+        chain_id
+        epoch_id
+        proposed_state_root
+        creator_addr
+        txid_hi
+    }
+}
+
+// --- MSG_CONS_PROPOSE (0x30) summary decoder ---
+
+pub struct MainnetProposeSummary {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub round: u32
+    pub valid_round: Option<u32>
+    pub header_proto: u16
+    pub proposed_state_root: [u8; 32]
+    pub creator_addr: str
+    pub txid_hi: u64
+    pub tx_count: u64
+    pub has_parent_commit: bool
+    pub proposer: str
+}
+
+pub fn mainnet_decode_propose_summary(raw: [u8]) -> MainnetProposeSummary fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mainnet_get_str_limited(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    let round = r.get_u32()?
+    if round > MAINNET_MAX_ROUND {
+        fail OceError { msg: "propose: round out of range" }
+    }
+    let vr_tag = r.get_u8()?
+    let valid_round: Option<u32> = if vr_tag == 0u8 {
+        .None
+    } else if vr_tag == 1u8 {
+        .Some(r.get_u32()?)
+    } else {
+        fail OceError { msg: "propose: bad valid_round option tag" }
+    }
+    let hdr = mainnet_get_header_summary(mut r)?
+    let tx_count = r.get_u32()?.to_u64()
+    if tx_count > 2048 {
+        fail OceError { msg: "propose: tx_count out of range" }
+    }
+    for _ in 0..tx_count {
+        let _ = r.get_hash32()?
+    }
+    let has_parent_commit = if hdr.proto_version == 4u16 {
+        let pc_tag = r.get_u8()?
+        if pc_tag == 0u8 {
+            false
+        } else if pc_tag == 1u8 {
+            let _ = r.get_bytes_limited(20971520)?
+            true
+        } else {
+            fail OceError { msg: "propose: bad parent_commit option tag" }
+        }
+    } else {
+        false
+    }
+    let proposer = mainnet_get_str_limited(mut r, 128)?
+    let _sig = mainnet_get_sig64_prefixed(mut r)?
+    mainnet_check_eof(r)?
+    MainnetProposeSummary {
+        chain_id
+        epoch_id
+        round
+        valid_round
+        header_proto: hdr.proto_version
+        proposed_state_root: hdr.proposed_state_root
+        creator_addr: hdr.creator_addr
+        txid_hi: hdr.txid_hi
+        tx_count
+        has_parent_commit
+        proposer
+    }
+}
+
+// --- MSG_CONS_FINALIZE (0x32) summary decoder ---
+
+pub struct MainnetFinalizeSummary {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub commit_round: u32
+    pub header_proto: u16
+    pub proposed_state_root: [u8; 32]
+    pub proposal_id: [u8; 32]
+    pub precommit_count: u64
+    pub has_parent_commit: bool
+}
+
+pub fn mainnet_decode_finalize_summary(raw: [u8]) -> MainnetFinalizeSummary fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mainnet_get_str_limited(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    let commit_round = r.get_u32()?
+    if commit_round > MAINNET_MAX_ROUND {
+        fail OceError { msg: "finalize: commit_round out of range" }
+    }
+    let hdr = mainnet_get_header_summary(mut r)?
+    let proposal_id = r.get_hash32()?
+    let precommit_count = r.get_u32()?.to_u64()
+    if precommit_count > 4096 {
+        fail OceError { msg: "finalize: precommit_count out of range" }
+    }
+    for _ in 0..precommit_count {
+        let _vc = mainnet_get_str_limited(mut r, 128)?
+        let _ve = r.get_u64()?
+        let _vr = r.get_u32()?
+        let _vt = r.get_u8()?
+        let _vp = r.get_hash32()?
+        let _vv = mainnet_get_str_limited(mut r, 128)?
+        let _vs = mainnet_get_sig64_prefixed(mut r)?
+    }
+    let has_parent_commit = if hdr.proto_version == 4u16 {
+        let pc_tag = r.get_u8()?
+        if pc_tag == 0u8 {
+            false
+        } else if pc_tag == 1u8 {
+            let _ = r.get_bytes_limited(20971520)?
+            true
+        } else {
+            fail OceError { msg: "finalize: bad parent_commit option tag" }
+        }
+    } else {
+        false
+    }
+    mainnet_check_eof(r)?
+    MainnetFinalizeSummary {
+        chain_id
+        epoch_id
+        commit_round
+        header_proto: hdr.proto_version
+        proposed_state_root: hdr.proposed_state_root
+        proposal_id
+        precommit_count
+        has_parent_commit
+    }
+}
+
+// --- MSG_EPOCH_BROADCAST (0x40) ---
+
+pub struct MainnetEpochBroadcast {
+    pub epoch_id: u64
+    pub root: str
+    pub confirmed_count: u32
+    pub producer: str
+    pub txs_serialized: Vec<str>
+}
+
+pub fn mainnet_encode_epoch_broadcast(b: MainnetEpochBroadcast) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_u64(b.epoch_id)
+    w.put_str(b.root)
+    w.put_u32(b.confirmed_count)
+    w.put_str(b.producer)
+    w.put_str_list(b.txs_serialized)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_decode_epoch_broadcast(raw: [u8]) -> MainnetEpochBroadcast fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let epoch_id = r.get_u64()?
+    let root = mainnet_get_str_limited(mut r, 256)?
+    let confirmed_count = r.get_u32()?
+    let producer = mainnet_get_str_limited(mut r, 128)?
+    let tx_count = r.get_u32()?.to_u64()
+    if tx_count > 4096 {
+        fail OceError { msg: "epoch_broadcast: too many txs" }
+    }
+    let txs_serialized: Vec<str> = Vec.with_capacity(tx_count)
+    for _ in 0..tx_count {
+        txs_serialized.push(mainnet_get_str_limited(mut r, 8388608)?)
+    }
+    mainnet_check_eof(r)?
+    MainnetEpochBroadcast {
+        epoch_id
+        root
+        confirmed_count
+        producer
+        txs_serialized
+    }
+}
+
+// --- QUERY_CATCHUP_RANGE_V2 (0x3a) & QUERY_BUNDLE (0x36) ---
+
+pub struct MainnetCatchupRangeQuery {
+    pub chain_id: str
+    pub request_id: str
+    pub from_epoch: u64
+    pub max_epochs: u32
+}
+
+pub fn mainnet_encode_catchup_range_query(q: MainnetCatchupRangeQuery) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(q.chain_id)
+    w.put_str(q.request_id)
+    w.put_u64(q.from_epoch)
+    w.put_u32(q.max_epochs)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_decode_catchup_range_query(raw: [u8]) -> MainnetCatchupRangeQuery fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mainnet_get_str_limited(mut r, 128)?
+    let request_id = mainnet_get_str_limited(mut r, 128)?
+    let from_epoch = r.get_u64()?
+    let max_epochs = r.get_u32()?
+    if max_epochs == 0u32 || max_epochs > 16u32 {
+        fail OceError { msg: "catchup_query: max_epochs out of range" }
+    }
+    mainnet_check_eof(r)?
+    MainnetCatchupRangeQuery {
+        chain_id
+        request_id
+        from_epoch
+        max_epochs
+    }
+}
+
+pub struct MainnetBundleQuery {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub proposal_id: [u8; 32]
+}
+
+pub fn mainnet_encode_bundle_query(q: MainnetBundleQuery) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(q.chain_id)
+    w.put_u64(q.epoch_id)
+    w.put_hash32(q.proposal_id)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_decode_bundle_query(raw: [u8]) -> MainnetBundleQuery fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mainnet_get_str_limited(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    let proposal_id = r.get_hash32()?
+    mainnet_check_eof(r)?
+    MainnetBundleQuery {
+        chain_id
+        epoch_id
+        proposal_id
+    }
+}
