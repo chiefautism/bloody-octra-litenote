@@ -36,6 +36,14 @@ pub fn node_id_of_pubkey(pubkey: [u8; 32]) -> str {
     hash_hex("octra:node_id:v1", pubkey)
 }
 
+pub fn node_id_of_pubkey_for_chain(chain_id: str, pubkey: [u8; 32]) -> str {
+    if chain_id == "octra-mainnet" {
+        hash_hex("octra:peer_identity", pubkey)
+    } else {
+        hash_hex("octra:node_id:v1", pubkey)
+    }
+}
+
 pub fn p2p_hello_sign_bytes(h: P2pHello) -> [u8; 32] {
     let w = OceWriter.new()
     w.put_str(h.chain_id)
@@ -48,7 +56,8 @@ pub fn p2p_hello_sign_bytes(h: P2pHello) -> [u8; 32] {
     w.put_u64(h.best_epoch)
     w.put_hash32(h.best_root)
     w.put_hash32(h.nonce)
-    hash("octra:p2p_hello:v1", w.as_bytes())
+    let tag = if h.chain_id == "octra-mainnet" { "octra:p2p_hello" } else { "octra:p2p_hello:v1" }
+    hash(tag, w.as_bytes())
 }
 
 pub fn put_p2p_hello(mut w: OceWriter, h: P2pHello) {
@@ -122,7 +131,8 @@ pub fn p2p_hello_ack_sign_bytes(ack: P2pHelloAck) -> [u8; 32] {
     let w = OceWriter.new()
     w.put_hash32(p2p_hello_sign_bytes(ack.hello))
     w.put_hash32(ack.challenge_nonce)
-    hash("octra:p2p_hello_ack:v1", w.as_bytes())
+    let tag = if ack.hello.chain_id == "octra-mainnet" { "octra:p2p_hello_ack" } else { "octra:p2p_hello_ack:v1" }
+    hash(tag, w.as_bytes())
 }
 
 pub fn p2p_hello_finish_sign_bytes(f: P2pHelloFinish) -> [u8; 32] {
@@ -133,7 +143,8 @@ pub fn p2p_hello_finish_sign_bytes(f: P2pHelloFinish) -> [u8; 32] {
     w.put_str(f.responder_node_id)
     w.put_hash32(f.initiator_nonce)
     w.put_hash32(f.responder_nonce)
-    hash("octra:p2p_hello_finish:v1", w.as_bytes())
+    let tag = if f.chain_id == "octra-mainnet" { "octra:p2p_hello_finish" } else { "octra:p2p_hello_finish:v1" }
+    hash(tag, w.as_bytes())
 }
 
 pub fn encode_p2p_hello_finish(f: P2pHelloFinish) -> Vec<u8> {
@@ -158,7 +169,7 @@ pub fn make_signed_p2p_hello(
     seed: [u8; 32],
 ) -> P2pHello {
     let pubkey = std.crypto.ed25519_public(seed)
-    let node_id = node_id_of_pubkey(pubkey)
+    let node_id = node_id_of_pubkey_for_chain(chain_id, pubkey)
     let node_addr = address_from_seed(seed)
     let h = P2pHello {
         chain_id: chain_id.clone()
@@ -179,7 +190,7 @@ pub fn make_signed_p2p_hello(
 }
 
 pub fn verify_p2p_hello(h: P2pHello) -> bool {
-    if h.node_id != node_id_of_pubkey(h.pubkey) {
+    if h.node_id != node_id_of_pubkey_for_chain(h.chain_id, h.pubkey) {
         return false
     }
     let msg = p2p_hello_sign_bytes(h)

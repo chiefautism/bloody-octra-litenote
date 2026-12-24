@@ -137,3 +137,22 @@ test "exact binary OCE1 P2pHello encode decode and Ed25519 verify" {
     assert h2.best_epoch == 100
     assert verify_p2p_hello(h2)
 }
+
+test "mainnet P2pHello uses mainnet branch domain tags" {
+    let seed: [u8; 32] = [11u8; 32]
+    let pk = std.crypto.ed25519_public(seed)
+    let nonce: [u8; 32] = [13u8; 32]
+    let cfg_hash = hash32_from_hex("aa32657d3c907b0ede5ca9bc8fc39db21f9f4c600d772f70500dd1c1b39f9bd3")?
+    let best_root = hash32_from_hex("6f3c291620dbdf3bb029ea3564d94433a692f2e2cd1db410fbc370f8282c80a4")?
+
+    let hm = make_signed_p2p_hello("octra-mainnet", cfg_hash, 19000u16, 2632742, best_root, nonce, seed)
+    assert hm.node_id == hash_hex("octra:peer_identity", pk)
+    assert hm.node_id != node_id_of_pubkey(pk)
+    assert verify_p2p_hello(hm)
+
+    let raw = encode_p2p_hello(hm)
+    let hm2 = decode_p2p_hello(raw.view_of())?
+    assert hm2.chain_id == "octra-mainnet"
+    assert hm2.node_id == hm.node_id
+    assert verify_p2p_hello(hm2)
+}
