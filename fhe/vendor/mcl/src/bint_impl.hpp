@@ -5,7 +5,7 @@
 
 #include <mcl/bint.hpp>
 
-#if CYBOZU_HOST == CYBOZU_HOST_INTEL
+#if CYBOZU_HOST == CYBOZU_HOST_INTEL && (defined(MCL_USE_XBYAK) || MCL_BINT_ASM_X64 == 1)
 
 #include <string.h>
 
@@ -29,7 +29,7 @@ uint32_t getCpuType()
 {
 	uint32_t type = 0;
 
-#if CYBOZU_HOST == CYBOZU_HOST_INTEL
+#if CYBOZU_HOST == CYBOZU_HOST_INTEL && (defined(MCL_USE_XBYAK) || MCL_BINT_ASM_X64 == 1)
 
 	using namespace Xbyak::util;
 	Cpu cpu;

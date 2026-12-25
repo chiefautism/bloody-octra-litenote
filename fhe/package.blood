@@ -8,7 +8,7 @@ Package {
         common: Link {
             c_sources: ["vendor/pvac/pvac_c_api.cpp", "pvac_bridge.cpp", "vendor/mcl/src/fp.cpp", "zk_bridge.cpp"]
             include_dirs: ["vendor/pvac/include", "vendor/mcl/include"]
-            c_flags: ["-std=c++17", "-O2", "-DMCL_USE_VINT", "-DMCL_DONT_USE_OPENSSL", "-DMCL_DONT_USE_XBYAK", "-DMCL_BINT_ASM=0", "-DMCL_FP_BIT=256", "-DMCL_FR_BIT=256", "-DMCL_SIZEOF_UNIT=8"]
+            c_flags: ["-std=c++17", "-O3", "-DMCL_USE_VINT", "-DMCL_DONT_USE_OPENSSL", "-DMCL_DONT_USE_XBYAK", "-DMCL_BINT_ASM=0", "-DMCL_BINT_ASM_X64=0", "-DMCL_FP_BIT=256", "-DMCL_FR_BIT=256", "-DMCL_SIZEOF_UNIT=8"]
         }
         macos: Link {
             libs: ["c++"]

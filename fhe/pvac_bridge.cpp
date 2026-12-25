@@ -6,31 +6,43 @@
 #include <cstdint>
 #include <cstddef>
 #include <mutex>
+#include <vector>
 
 namespace {
-struct CachedKey {
-    std::mutex mu;
-    bool valid = false;
+struct CachedKeyEntry {
     uint8_t seed[32] = {};
-    pvac_params prm = nullptr;
     pvac_pubkey pk = nullptr;
     pvac_seckey sk = nullptr;
+};
+
+struct CachedKey {
+    static constexpr size_t MAX_ENTRIES = 16;
+    std::mutex mu;
+    pvac_params prm = nullptr;
+    std::vector<CachedKeyEntry> entries;
 
     void get(const uint8_t s[32], pvac_pubkey *pk_out, pvac_seckey *sk_out) {
         if (!prm) {
             prm = pvac_default_params();
         }
-        if (!valid || std::memcmp(seed, s, 32) != 0) {
-            if (valid) {
-                pvac_free_pubkey(pk);
-                pvac_free_seckey(sk);
+        for (const auto &e : entries) {
+            if (std::memcmp(e.seed, s, 32) == 0) {
+                *pk_out = e.pk;
+                *sk_out = e.sk;
+                return;
             }
-            pvac_keygen_from_seed(prm, s, &pk, &sk);
-            std::memcpy(seed, s, 32);
-            valid = true;
         }
-        *pk_out = pk;
-        *sk_out = sk;
+        if (entries.size() >= MAX_ENTRIES) {
+            pvac_free_pubkey(entries.front().pk);
+            pvac_free_seckey(entries.front().sk);
+            entries.erase(entries.begin());
+        }
+        CachedKeyEntry fresh;
+        std::memcpy(fresh.seed, s, 32);
+        pvac_keygen_from_seed(prm, s, &fresh.pk, &fresh.sk);
+        entries.push_back(fresh);
+        *pk_out = fresh.pk;
+        *sk_out = fresh.sk;
     }
 };
 

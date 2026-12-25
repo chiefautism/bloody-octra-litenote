@@ -91,7 +91,6 @@ pub fn private_ledger_encrypt(
     if acc.public_balance < amount {
         fail PrivateLedgerError { msg: "insufficient public balance for encrypt" }
     }
-    private_ledger_verify_zero(wallet_seed, tx_hash, epoch_id, "encrypt_zero")?
 
     let delta_ct = fhe_encrypt_balance(wallet_seed, amount, tx_hash, epoch_id, "encrypt") catch {
         FheError { msg } => fail PrivateLedgerError { msg }
@@ -178,7 +177,6 @@ pub fn private_ledger_transfer(
     if sender_plain < amount {
         fail PrivateLedgerError { msg: "insufficient sender encrypted balance" }
     }
-    private_ledger_verify_zero(wallet_seed, tx_hash, epoch_id, "transfer_zero")?
 
     let delta_ct = fhe_encrypt_balance(wallet_seed, amount, tx_hash, epoch_id, "transfer") catch {
         FheError { msg } => fail PrivateLedgerError { msg }
