@@ -236,7 +236,7 @@ pub fn dial_octra_devnet_peer(
         nonce,
         seed,
     )
-    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    let timeout = std.os.Timespec { sec: 10, nsec: 0 }
     let fd = std.sys.Net.connect(addr, .Some(timeout))?
     defer { std.sys.Net.close_quiet(move fd) }
 
@@ -262,6 +262,60 @@ pub fn dial_octra_devnet_peer(
     let fin_payload = encode_p2p_hello_finish(fin)
     send_frame_tcp(fd, Frame { msg_type: MSG_HELLO_FINISH, payload: move fin_payload })?
     ack
+}
+
+pub fn connect_octra_mainnet_peer_fd(
+    addr: std.sys.SocketAddr,
+    cfg: NetworkConfig,
+    seed: [u8; 32],
+    nonce: [u8; 32],
+    mut out_ack: Option<P2pHelloAck>,
+) -> std.os.Fd needs { std.sys.Net } fails { FrameError, OceError, std.sys.IoError, std.Malformed } {
+    let cfg_hash = if cfg.consensus_config_hash.len() == 64 {
+        hash32_from_hex(cfg.consensus_config_hash)?
+    } else {
+        nil_hash()
+    }
+    let best_root = if cfg.checkpoint_state_root.len() == 64 {
+        hash32_from_hex(cfg.checkpoint_state_root)?
+    } else {
+        nil_hash()
+    }
+    let hello = make_signed_p2p_hello(
+        cfg.chain_id,
+        cfg_hash,
+        19000u16,
+        cfg.checkpoint_epoch,
+        best_root,
+        nonce,
+        seed,
+    )
+    let timeout = std.os.Timespec { sec: 10, nsec: 0 }
+    let fd = std.sys.Net.connect(addr, .Some(timeout))?
+    errdefer { std.sys.Net.close_quiet(move fd) }
+
+    let payload = encode_p2p_hello(hello)
+    send_frame_tcp(fd, Frame { msg_type: MSG_HELLO, payload })?
+    let resp = recv_frame_tcp(fd)?
+    if resp.msg_type != MSG_HELLO_ACK {
+        fail FrameError { msg: "expected MSG_HELLO_ACK (0x02)" }
+    }
+    let ack = decode_p2p_hello_ack(resp.payload.view_of())?
+
+    let fin = P2pHelloFinish {
+        chain_id: hello.chain_id.clone()
+        consensus_config_hash: cfg_hash
+        initiator_node_id: hello.node_id.clone()
+        responder_node_id: ack.hello.node_id.clone()
+        initiator_nonce: hello.nonce
+        responder_nonce: ack.hello.nonce
+        signature: [0u8; 64]
+    }
+    fin.signature = std.crypto.ed25519_sign_bytes(seed, p2p_hello_finish_sign_bytes(fin))
+    let fin_payload = encode_p2p_hello_finish(fin)
+    send_frame_tcp(fd, Frame { msg_type: MSG_HELLO_FINISH, payload: move fin_payload })?
+    out_ack = .Some(move ack)
+    fd
 }
 
 priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
@@ -352,6 +406,71 @@ pub fn observe_octra_mainnet_peer(
         if pk_res is .Some(pk) {
             known_pubkeys.insert(v.address.clone(), pk)
         }
+    }
+
+    // When max_frames == 0, run a live catchup probe (QUERY_EPOCH_ROOT + QUERY_CATCHUP_RANGE_V2 + QUERY_BUNDLE).
+    if max_frames == 0 {
+        let tip = ack.hello.best_epoch
+        let probe_count: u64 = 0
+        if tip >= 4 {
+            // 1. QUERY_EPOCH_ROOT for tip - 1
+            let q_ep = tip - 1
+            let q_pl = mainnet_catchup_encode_epoch_root_query(MainnetCatchupEpochRootQuery {
+                chain_id: cfg.chain_id.clone()
+                epoch_id: q_ep
+            })
+            send_frame_tcp(fd, Frame { msg_type: MSG_QUERY_EPOCH_ROOT, payload: move q_pl })?
+            let r_f = mainnet_catchup_recv_matching(fd, MSG_EPOCH_ROOT_RESPONSE, 64)?
+            let er = mainnet_catchup_decode_epoch_root_response(r_f.payload.view_of())?
+            let er_sig = mainnet_catchup_verify_epoch_root_response(er, ack.hello.pubkey)
+            let er_root = match er.state_root {
+                .Some(h) => std.enc.hex_32(h)
+                .None => "none"
+            }
+            write_stdout_line("{\"event\":\"epoch_root\",\"epoch_id\":${er.epoch_id},\"head_epoch\":${er.responder_head_epoch},\"responder\":\"${er.responder_addr}\",\"state_root\":\"$er_root\",\"sig_valid\":$er_sig}")
+            probe_count += 1
+
+            // 2. QUERY_CATCHUP_RANGE_V2 for tip - 3 .. tip
+            let from_ep = tip - 3
+            let req_id = mainnet_catchup_make_complete_request_id(hash("octra:catchup_range_request_id", nonce))
+            let cq_pl = mainnet_catchup_encode_range_query(MainnetCatchupRangeV2Query {
+                chain_id: cfg.chain_id.clone()
+                request_id: req_id
+                from_epoch: from_ep
+                max_epochs: 3u32
+            })
+            send_frame_tcp(fd, Frame { msg_type: MSG_QUERY_CATCHUP_RANGE_V2, payload: move cq_pl })?
+            let cr_f = mainnet_catchup_recv_matching(fd, MSG_CATCHUP_RANGE_RESPONSE_V2, 64)?
+            let cr = mainnet_catchup_decode_range_response_full(cr_f.payload.view_of())?
+            let cr_sig = mainnet_catchup_verify_range_response_full(from_ep, cr, ack.hello.pubkey)
+            let cr_chain = mainnet_catchup_verify_chain(cr.records)
+            write_stdout_line("{\"event\":\"catchup_range_v2\",\"status\":\"${cr.status}\",\"records\":${cr.records.len()},\"responder\":\"${cr.responder_addr}\",\"sig_valid\":$cr_sig,\"chain_valid\":$cr_chain}")
+            for i in 0..cr.records.len() {
+                let rec = cr.records[i]
+                let sr = std.enc.hex_32(rec.state_root)
+                let pid = std.enc.hex_32(rec.finalize_summary.proposal_id)
+                write_stdout_line("{\"event\":\"catchup_record\",\"index\":$i,\"epoch_id\":${rec.epoch_id},\"tx_count\":${rec.tx_hashes.len()},\"precommits\":${rec.finalize_summary.precommit_count},\"state_root\":\"$sr\",\"proposal_id\":\"$pid\"}")
+            }
+            probe_count += 1
+
+            // 3. QUERY_BUNDLE for the first returned epoch's proposal_id (best-effort)
+            if cr.records.len() > 0 {
+                let b_ep = cr.records[0].epoch_id
+                let b_pid = cr.records[0].finalize_summary.proposal_id
+                let bq_pl = mainnet_catchup_encode_bundle_query(MainnetCatchupBundleQuery {
+                    chain_id: cfg.chain_id.clone()
+                    epoch_id: b_ep
+                    proposal_id: b_pid
+                })
+                send_frame_tcp(fd, Frame { msg_type: MSG_QUERY_BUNDLE, payload: move bq_pl })?
+                let br_f = mainnet_catchup_recv_matching(fd, MSG_BUNDLE_RESPONSE, 64)?
+                let br = mainnet_catchup_decode_bundle_response(br_f.payload.view_of())?
+                let br_sig = mainnet_catchup_verify_bundle_response(br, ack.hello.pubkey)
+                write_stdout_line("{\"event\":\"bundle\",\"epoch_id\":${br.epoch_id},\"tx_count\":${br.tx_hashes.len()},\"receipts\":${br.receipts_json.len()},\"responder\":\"${br.responder_addr}\",\"sig_valid\":$br_sig}")
+                probe_count += 1
+            }
+        }
+        return probe_count
     }
 
     // Immediately request peer list on the live session.

@@ -1,0 +1,195 @@
+// Native BN254 Groth16 ZK verifier & guest_receipt verification in Blood.
+// Mirrors lite_node_mainnet/zk_ffi/{zk_stubs.cpp,zk_ffi.ml,guest_receipt.ml}.
+
+pub const ZK_VK_FIXED_SIZE: u64 = 458
+pub const ZK_G1_SIZE: u64 = 64
+pub const ZK_PROOF_SIZE: u64 = 262
+pub const ZK_FE_SIZE: u64 = 32
+pub const ZK_GUEST_RECEIPT_SIZE: u64 = 356
+
+extern service ZkNative {
+    fn init() -> i32 = "octra_zk_init"
+    fn groth16_verify_bn254(vk: [u8], proof: [u8], inputs: [u8]) -> i32 = "octra_zk_groth16_verify_bn254"
+    fn make_valid_groth16_bn254(
+        n_public: u32,
+        mut vk_out: [u8],
+        mut proof_out: [u8],
+        mut inputs_out: [u8],
+    ) -> i32 = "octra_zk_make_valid_groth16_bn254"
+}
+
+pub struct ZkError {
+    pub msg: str
+}
+
+pub fn zk_init() needs { ZkNative } fails { ZkError } {
+    if ZkNative.init() != 1i32 {
+        fail ZkError { msg: "mcl BN254 initialization failed" }
+    }
+}
+
+pub fn zk_groth16_verify_bn254(
+    vk: [u8],
+    proof: [u8],
+    inputs: [u8],
+) -> bool needs { ZkNative } fails { ZkError } {
+    let rc = ZkNative.groth16_verify_bn254(vk, proof, inputs)
+    if rc < 0i32 {
+        fail ZkError { msg: "mcl BN254 initialization failed" }
+    }
+    rc == 1i32
+}
+
+pub fn zk_vk_size_for_inputs(n_public: u32) -> u64 {
+    ZK_VK_FIXED_SIZE + (n_public.to_u64() + 1) * ZK_G1_SIZE
+}
+
+// ---------------------------------------------------------------------------
+// Guest receipt verification (exact 1:1 port of zk_ffi/guest_receipt.ml)
+// ---------------------------------------------------------------------------
+
+priv fn zk_hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10u8
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10u8
+    }
+    0u8
+}
+
+priv fn zk_decode_hex(hex: str) -> Vec<u8> {
+    let n = hex.len() / 2
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let hi = zk_hex_nibble(hex.byte(i * 2))
+        let lo = zk_hex_nibble(hex.byte(i * 2 + 1))
+        out.push((hi << 4) | lo)
+    }
+    out
+}
+
+pub fn zk_guest_vk_bytes() -> Vec<u8> {
+    // Exact 842-byte OG16V1 BN254 verifying key (n_public = 5) from zk_ffi/guest_receipt.ml
+    let s = "4f47313656310000000521c7d728a5fd961fc179ec5eab938f564deba5b271e1"
+    s.push("c90c2c29a79648418fc12317bd9b644830ef5ffec1c2d46b5442aa8029d41eb5")
+    s.push("8fb8fc939fb03365e00e0d964538da2653f2e62499571e6c78afb8909d3ea810")
+    s.push("7f306bd6928253680a3a1c3c9339849225980c7d3f824f80d19e2a9c2554b6ab")
+    s.push("2160fa9635528f693fc02677b02e199903c8131b8e9fafaa7d5b0eeda406cf3d")
+    s.push("190e01cfdce881ab30ca2c8e3c3c5153ef35c01baddac0d2e24dfee9dd922d81")
+    s.push("9aae54fa90e175f9625e1800deef121f1e76426a00665e5c4479674322d4f75e")
+    s.push("dadd46debd5cd992f6ed198e9393920d483a7260bfb731fb5d25f1aa493335a9")
+    s.push("e71297e485b7aef312c212c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43")
+    s.push("d37b4ce6cc0166fa7daa090689d0585ff075ec9e99ad690c3395bc4b313370b3")
+    s.push("8ef355acdadcd122975b1723616533dd6ae53502c9c506a81f23f543d68750b5")
+    s.push("133ebfbe1f4746b3b01111b7e9276171bb0efd647fc63e38bbfba3076f20daca")
+    s.push("8cd52bcc7284d9b1c6eb05865c701a782e7a81549613e8f8832f6a6d86a809ca")
+    s.push("794fd7e99b54e626080c0c4684810202d51d39e2b093a0a9187afacb75e20300")
+    s.push("0170f23687b2cc786b262cd6bf7f164af0b6b0bbbe0fdcb06ee0c1ba07f8e6eb")
+    s.push("2f9f3943a90cb1d402900a76f7e6e8a78d71649eb7e3132018885e2f57ccca64")
+    s.push("394738e746c63c9fa83b0f5460f3b7221705435e745da21e276536379c0113c1")
+    s.push("3c4255e7ae101f1e90bf022b4d6c4b7dbdeed528d5abe6eddd6f2bd4ae4b9b04")
+    s.push("50dc18901fc727da799c0b0ae6e491bc04c544da9e8cd4857d201b4cfa0222db")
+    s.push("e96aac97f044fdf1c922123e064d2ffdb7f8094b727cde1c0beea6d4d551e574")
+    s.push("3a336804f8effb7f07ac097c875a6ebd0999b06e7267ff3d8a6bf859bb9635ab")
+    s.push("ae07cb6b3534ba409a832d84b73fb0f397e356b524f2d0e9ddc9d0f6ac75e566")
+    s.push("041147ee8554879183ec1807204ddcd27506ba72e17b55227b0bf310136ecb40")
+    s.push("c74acd52f3ccfbcba9f7011078b5c7767fe73bb54241dcd143ee805ea4383d48")
+    s.push("d46bced129482c8c2021008c7b7c98d78c07a2c4be5f6be7082ba41021611f9a")
+    s.push("2dfc016f8bbb37d36bee09ce6d246baeac24b5a404ca175c2cc4a974e217176f")
+    s.push("e2ec2a6c22eb60fd65c1")
+    zk_decode_hex(s)
+}
+
+pub fn zk_guest_recursion_hash() -> [u8; 32] {
+    let v = zk_decode_hex("002f850ee998974d6cc00e50cd0814b098c05bfade466d28573240d057f25352")
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn zk_guest_owner_program() -> [u8; 32] {
+    let v = zk_decode_hex("00073733e25268401b0109308c5a3cc7062873b6f9eb1a954f84233f937b64a6")
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn zk_guest_public_field(public_data: [u8]) -> [u8; 32] {
+    let d = std.crypto.sha256(public_data)
+    d[0] = d[0] & 31u8
+    d
+}
+
+pub fn zk_guest_points(receipt: [u8]) -> Vec<u8> fails { ZkError } {
+    if receipt.len() != ZK_GUEST_RECEIPT_SIZE {
+        fail ZkError { msg: "guest receipt must be 356 bytes" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(ZK_PROOF_SIZE)
+    let magic = std.bytes.of_str("OG16P1")
+    for i in 0..6u64 {
+        out.push(magic[i])
+    }
+    // Field order [0; 1; 3; 2; 5; 4; 6; 7] matching zk_ffi/guest_receipt.ml
+    let order: [u64; 8] = [0, 1, 3, 2, 5, 4, 6, 7]
+    for idx in 0..8u64 {
+        let start = 100 + 32 * order[idx]
+        for j in 0..32u64 {
+            out.push(receipt[start + j])
+        }
+    }
+    out
+}
+
+pub fn zk_verify_guest_receipt(
+    program: [u8],
+    public_data: [u8],
+    receipt: [u8],
+) -> bool needs { ZkNative } fails { ZkError } {
+    if program.len() != 32 || receipt.len() != ZK_GUEST_RECEIPT_SIZE {
+        return false
+    }
+    // Header magic 0x43 0x88 0xa2 0x1c
+    if receipt[0] != 0x43u8 || receipt[1] != 0x88u8 || receipt[2] != 0xa2u8 || receipt[3] != 0x1cu8 {
+        return false
+    }
+    // Bytes 4..36 must be 32 zero bytes (success)
+    for i in 4..36u64 {
+        if receipt[i] != 0u8 {
+            return false
+        }
+    }
+    // Bytes 36..68 must equal recursion hash
+    let rec = zk_guest_recursion_hash()
+    for i in 0..32u64 {
+        if receipt[36 + i] != rec[i] {
+            return false
+        }
+    }
+    let pub_field = zk_guest_public_field(public_data)
+    let inputs: Vec<u8> = Vec.with_capacity(160)
+    for i in 0..32u64 { inputs.push(program[i]) }
+    for i in 0..32u64 { inputs.push(pub_field[i]) }
+    for _ in 0..32u64 { inputs.push(0u8) }
+    for i in 0..32u64 { inputs.push(rec[i]) }
+    for i in 0..32u64 { inputs.push(receipt[68 + i]) }
+
+    let vk = zk_guest_vk_bytes()
+    let pf = zk_guest_points(receipt)?
+    zk_groth16_verify_bn254(vk.view_of(), pf.view_of(), inputs.view_of())?
+}
+
+pub fn zk_verify_owner_receipt(
+    public_data: [u8],
+    receipt: [u8],
+) -> bool needs { ZkNative } fails { ZkError } {
+    let owner = zk_guest_owner_program()
+    zk_verify_guest_receipt(owner, public_data, receipt)?
+}

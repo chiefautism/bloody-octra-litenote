@@ -1,0 +1,76 @@
+// End-to-end real-FHE private_ledger tests using native C++17 PVAC FHE engine.
+
+priv fn pl_test_seed() -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str("octra-priv-test-1").view_of())
+}
+
+test "private_ledger real PVAC FHE: Encrypt(1000) -> PrivateTransfer(250) -> Decrypt(750)" {
+    provide { PvacNative } {
+        let seed = pl_test_seed()
+        let st = PrivateLedgerState.new()
+        let alice = "octAlicePrivate1"
+        let bob = "octBobPrivate2"
+        st.credit_public(alice, 2000)
+
+        // 1. Encrypt(1000)
+        let ct_enc = private_ledger_encrypt(mut st, alice, seed, 1000, "tx-enc-1", 10)?
+        assert is_fhe_cipher(ct_enc)
+        assert st.get_account(alice).public_balance == 1000
+        assert st.get_account(alice).decrypt_allowance == 1000
+        let dec1 = fhe_decrypt_balance(seed, st.get_account(alice).encrypted_balance)?
+        assert dec1 == 1000
+
+        // 2. PrivateTransfer(250) from alice -> bob
+        let (alice_ct, bob_ct) = private_ledger_transfer(mut st, alice, bob, seed, 250, "tx-xfer-2", 11)?
+        let alice_bal = fhe_decrypt_balance(seed, alice_ct)?
+        let bob_bal = fhe_decrypt_balance(seed, bob_ct)?
+        assert alice_bal == 750
+        assert bob_bal == 250
+        assert st.get_account(alice).decrypt_allowance == 750
+        assert st.get_account(bob).decrypt_allowance == 250
+
+        // 3. Decrypt(750) for alice succeeds and restores public balance to 1750
+        let _ = private_ledger_decrypt(mut st, alice, seed, 750, "tx-dec-3", 12)?
+        assert st.get_account(alice).public_balance == 1750
+        assert st.get_account(alice).decrypt_allowance == 0
+        let alice_rem = fhe_decrypt_balance(seed, st.get_account(alice).encrypted_balance)?
+        assert alice_rem == 0
+
+        // 4. Decrypt exceeding allowance is rejected
+        let over_dec = try private_ledger_decrypt(mut st, bob, seed, 300, "tx-dec-bad", 13)
+        assert over_dec.is_err()
+    }
+}
+
+test "private_ledger stealth transfer, nullifier double-claim rejection, and encrypted slots" {
+    provide { PvacNative } {
+        let seed = pl_test_seed()
+        let st = PrivateLedgerState.new()
+        let alice = "octAliceStealth"
+        let carol = "octCarolStealth"
+        st.credit_public(alice, 1000)
+
+        let _ = private_ledger_encrypt(mut st, alice, seed, 600, "tx-st-enc", 20)?
+        let note_id = private_ledger_stealth_send(mut st, alice, "tag-carol", seed, 200, "tx-st-send", 21)?
+
+        // First claim succeeds
+        let claimed = private_ledger_stealth_claim(mut st, carol, note_id, "nullifier-1", seed)?
+        assert claimed == 200
+        let carol_plain = fhe_decrypt_balance(seed, st.get_account(carol).encrypted_balance)?
+        assert carol_plain == 200
+
+        // Double-claim with same nullifier OR different nullifier on same note is rejected
+        let dup1 = try private_ledger_stealth_claim(mut st, carol, note_id, "nullifier-1", seed)
+        assert dup1.is_err()
+        let dup2 = try private_ledger_stealth_claim(mut st, carol, note_id, "nullifier-2", seed)
+        assert dup2.is_err()
+
+        // Valid encrypted slot put/get succeeds; tampered ciphertext is rejected
+        let slot_ct = st.get_account(carol).encrypted_balance.clone()
+        private_ledger_slot_put(mut st, "slot:carol:0", slot_ct, 22)?
+        assert private_ledger_slot_get(st, "slot:carol:0").is_some()
+
+        let bad_slot = try private_ledger_slot_put(mut st, "slot:bad", "hfhe_v1|AAAA", 22)
+        assert bad_slot.is_err()
+    }
+}

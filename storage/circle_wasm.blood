@@ -1,0 +1,1453 @@
+// Deterministic WebAssembly v1 (\0asm\x01\0\0\0) parser, validator, metered interpreter,
+// Octra Circle host ABI, OCWR1/OCWS1 call codec, and HFHE transcript commitment hashing.
+// Mirrors lite_node_mainnet/lib/core/circle_wasm/{circle_wasm_codec.ml, circle_hfhe_transcript.ml, circle_wasm_host.ml}.
+
+pub const CIRCLE_WASM_PAGE_SIZE: u64 = 65536
+pub const CIRCLE_WASM_MAX_PAGES: u32 = 256
+pub const CIRCLE_WASM_MAX_CALL_DEPTH: u64 = 64
+pub const CIRCLE_WASM_MAX_HFHE_ENTRIES: u64 = 16
+pub const CIRCLE_WASM_MAX_HFHE_VERIFIERS: u64 = 2
+pub const CIRCLE_WASM_CODEC_REQ_MAGIC: str = "OCWR1"
+pub const CIRCLE_WASM_CODEC_RESP_MAGIC: str = "OCWS1"
+pub const CIRCLE_WASM_HFHE_SCHEMA: str = "octra_circle_hfhe_transcript_v1"
+
+pub struct CircleWasmError {
+    pub code: str
+    pub msg: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum CircleWasmValType {
+    I32
+    I64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CircleWasmVal {
+    I32(i32)
+    I64(i64)
+}
+
+pub struct CircleWasmFuncType {
+    pub params: Vec<CircleWasmValType>
+    pub results: Vec<CircleWasmValType>
+}
+
+pub struct CircleWasmImport {
+    pub module_name: str
+    pub field_name: str
+    pub type_idx: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CircleWasmGlobal {
+    pub val_type: CircleWasmValType
+    pub is_mut: bool
+    pub init_val: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CircleWasmExportKind {
+    Func
+    Table
+    Memory
+    Global
+}
+
+pub struct CircleWasmExport {
+    pub name: str
+    pub kind: CircleWasmExportKind
+    pub index: u32
+}
+
+pub struct CircleWasmDataSegment {
+    pub offset: u32
+    pub bytes: Vec<u8>
+}
+
+pub struct CircleWasmFuncBody {
+    pub locals: Vec<CircleWasmValType>
+    pub code: Vec<u8>
+}
+
+pub struct CircleWasmModule {
+    pub types: Vec<CircleWasmFuncType>
+    pub imports: Vec<CircleWasmImport>
+    pub func_type_indices: Vec<u32>
+    pub has_memory: bool
+    pub mem_min_pages: u32
+    pub mem_max_pages: Option<u32>
+    pub globals: Vec<CircleWasmGlobal>
+    pub exports: Vec<CircleWasmExport>
+    pub bodies: Vec<CircleWasmFuncBody>
+    pub data_segments: Vec<CircleWasmDataSegment>
+}
+
+// --- LEB128 Binary Reader ---
+
+priv struct WasmReader {
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+priv fn wr_new(raw: [u8]) -> WasmReader {
+    let v: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        v.push(raw[i])
+    }
+    WasmReader { data: move v, pos: 0 }
+}
+
+priv fn wr_remaining(r: WasmReader) -> u64 {
+    if r.pos >= r.data.len() { 0 } else { r.data.len() - r.pos }
+}
+
+priv fn wr_read_u8(mut r: WasmReader) -> u8 fails { CircleWasmError } {
+    if r.pos >= r.data.len() {
+        fail CircleWasmError { code: "wasm_eof", msg: "unexpected end of wasm binary" }
+    }
+    let b = r.data[r.pos]
+    r.pos += 1
+    b
+}
+
+priv fn wr_read_bytes(mut r: WasmReader, n: u64) -> Vec<u8> fails { CircleWasmError } {
+    if r.pos + n > r.data.len() {
+        fail CircleWasmError { code: "wasm_eof", msg: "unexpected end of wasm bytes" }
+    }
+    let out = r.data.slice(r.pos, r.pos + n)
+    r.pos += n
+    out
+}
+
+priv fn wr_read_u32_leb(mut r: WasmReader) -> u32 fails { CircleWasmError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..5u64 {
+        let b = wr_read_u8(mut r)?
+        let low = (b & 0x7fu8).to_u64()
+        if shift == 28 && low > 0x0fu64 {
+            fail CircleWasmError { code: "wasm_leb_overflow", msg: "u32 leb128 overflow" }
+        }
+        result = result | (low << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result.to_u32()
+        }
+        shift += 7
+    }
+    fail CircleWasmError { code: "wasm_leb_overflow", msg: "u32 leb128 too long" }
+}
+
+priv fn wr_read_i32_leb(mut r: WasmReader) -> i32 fails { CircleWasmError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..5u64 {
+        let b = wr_read_u8(mut r)?
+        let low = (b & 0x7fu8).to_u64()
+        result = result | (low << shift)
+        shift += 7
+        if (b & 0x80u8) == 0u8 {
+            if shift < 32 && (b & 0x40u8) != 0u8 {
+                result = result | (0xffffffffffffffffu64 << shift)
+            }
+            return result.to_u32().to_i32()
+        }
+    }
+    fail CircleWasmError { code: "wasm_leb_overflow", msg: "i32 leb128 too long" }
+}
+
+priv fn wr_read_i64_leb(mut r: WasmReader) -> i64 fails { CircleWasmError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..10u64 {
+        let b = wr_read_u8(mut r)?
+        let low = (b & 0x7fu8).to_u64()
+        result = result | (low << shift)
+        shift += 7
+        if (b & 0x80u8) == 0u8 {
+            if shift < 64 && (b & 0x40u8) != 0u8 {
+                result = result | (0xffffffffffffffffu64 << shift)
+            }
+            return result.to_i64()
+        }
+    }
+    fail CircleWasmError { code: "wasm_leb_overflow", msg: "i64 leb128 too long" }
+}
+
+priv fn wr_read_str(mut r: WasmReader) -> str fails { CircleWasmError } {
+    let len = wr_read_u32_leb(mut r)?.to_u64()
+    let raw = wr_read_bytes(mut r, len)?
+    std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail CircleWasmError { code: "wasm_utf8", msg: "invalid utf-8 name in wasm" }
+    }
+}
+
+priv fn parse_val_type(b: u8) -> CircleWasmValType fails { CircleWasmError } {
+    if b == 0x7fu8 { return .I32 }
+    if b == 0x7eu8 { return .I64 }
+    fail CircleWasmError { code: "wasm_valtype", msg: "unsupported wasm value type: $b" }
+}
+
+priv fn parse_const_init_expr(mut r: WasmReader) -> i64 fails { CircleWasmError } {
+    let op = wr_read_u8(mut r)?
+    let val: i64 = if op == 0x41u8 {
+        wr_read_i32_leb(mut r)?.to_i64()
+    } else if op == 0x42u8 {
+        wr_read_i64_leb(mut r)?
+    } else {
+        fail CircleWasmError { code: "wasm_init_expr", msg: "unsupported init expr opcode: $op" }
+    }
+    let end_op = wr_read_u8(mut r)?
+    if end_op != 0x0bu8 {
+        fail CircleWasmError { code: "wasm_init_expr", msg: "init expr missing end opcode" }
+    }
+    val
+}
+
+pub fn circle_wasm_parse_module(raw: [u8]) -> CircleWasmModule fails { CircleWasmError } {
+    if raw.len() < 8 {
+        fail CircleWasmError { code: "wasm_magic", msg: "wasm binary too short" }
+    }
+    if raw[0] != 0x00u8 || raw[1] != 0x61u8 || raw[2] != 0x73u8 || raw[3] != 0x6du8
+        || raw[4] != 0x01u8 || raw[5] != 0x00u8 || raw[6] != 0x00u8 || raw[7] != 0x00u8
+    {
+        fail CircleWasmError { code: "wasm_magic", msg: "invalid wasm v1 magic/version header" }
+    }
+    let r = wr_new(raw)
+    r.pos = 8
+
+    let types: Vec<CircleWasmFuncType> = []
+    let imports: Vec<CircleWasmImport> = []
+    let func_type_indices: Vec<u32> = []
+    let has_memory = false
+    let mem_min_pages: u32 = 0
+    let mem_max_pages: Option<u32> = .None
+    let globals: Vec<CircleWasmGlobal> = []
+    let exports: Vec<CircleWasmExport> = []
+    let bodies: Vec<CircleWasmFuncBody> = []
+    let data_segments: Vec<CircleWasmDataSegment> = []
+
+    while wr_remaining(r) > 0 {
+        let sec_id = wr_read_u8(mut r)?
+        let sec_len = wr_read_u32_leb(mut r)?.to_u64()
+        let sec_end = r.pos + sec_len
+        if sec_end > r.data.len() {
+            fail CircleWasmError { code: "wasm_section", msg: "section $sec_id exceeds binary length" }
+        }
+        if sec_id == 0u8 {
+            // Custom section: skip
+            r.pos = sec_end
+        } else if sec_id == 1u8 {
+            // Type section
+            let count = wr_read_u32_leb(mut r)?.to_u64()
+            for _ in 0..count {
+                let form = wr_read_u8(mut r)?
+                if form != 0x60u8 {
+                    fail CircleWasmError { code: "wasm_type", msg: "expected func type 0x60" }
+                }
+                let np = wr_read_u32_leb(mut r)?.to_u64()
+                let params: Vec<CircleWasmValType> = Vec.with_capacity(np)
+                for _ in 0..np {
+                    params.push(parse_val_type(wr_read_u8(mut r)?)?)
+                }
+                let nr = wr_read_u32_leb(mut r)?.to_u64()
+                let results: Vec<CircleWasmValType> = Vec.with_capacity(nr)
+                for _ in 0..nr {
+                    results.push(parse_val_type(wr_read_u8(mut r)?)?)
+                }
+                types.push(CircleWasmFuncType { params: move params, results: move results })
+            }
+        } else if sec_id == 2u8 {
+            // Import section (functions only in Circle deterministic subset)
+            let count = wr_read_u32_leb(mut r)?.to_u64()
+            for _ in 0..count {
+                let module_name = wr_read_str(mut r)?
+                let field_name = wr_read_str(mut r)?
+                let kind = wr_read_u8(mut r)?
+                if kind != 0x00u8 {
+                    fail CircleWasmError { code: "wasm_import", msg: "only function imports are supported" }
+                }
+                let type_idx = wr_read_u32_leb(mut r)?
+                if type_idx.to_u64() >= types.len() {
+                    fail CircleWasmError { code: "wasm_import", msg: "import type index out of range" }
+                }
+                imports.push(CircleWasmImport { module_name, field_name, type_idx })
+            }
+        } else if sec_id == 3u8 {
+            // Function section
+            let count = wr_read_u32_leb(mut r)?.to_u64()
+            for _ in 0..count {
+                let type_idx = wr_read_u32_leb(mut r)?
+                if type_idx.to_u64() >= types.len() {
+                    fail CircleWasmError { code: "wasm_func", msg: "function type index out of range" }
+                }
+                func_type_indices.push(type_idx)
+            }
+        } else if sec_id == 5u8 {
+            // Memory section
+            let count = wr_read_u32_leb(mut r)?.to_u64()
+            if count > 1 {
+                fail CircleWasmError { code: "wasm_memory", msg: "multiple memories not supported" }
+            }
+            if count == 1 {
+                let flags = wr_read_u8(mut r)?
+                let min_p = wr_read_u32_leb(mut r)?
+                if min_p > CIRCLE_WASM_MAX_PAGES {
+                    fail CircleWasmError { code: "wasm_memory", msg: "memory min pages exceeds cap" }
+                }
+                has_memory = true
+                mem_min_pages = min_p
+                if flags == 0x01u8 {
+                    let max_p = wr_read_u32_leb(mut r)?
+                    if max_p < min_p {
+                        fail CircleWasmError { code: "wasm_memory", msg: "memory max < min" }
+                    }
+                    mem_max_pages = .Some(if max_p > CIRCLE_WASM_MAX_PAGES { CIRCLE_WASM_MAX_PAGES } else { max_p })
+                } else if flags != 0x00u8 {
+                    fail CircleWasmError { code: "wasm_memory", msg: "invalid memory limits flags" }
+                }
+            }
+        } else if sec_id == 6u8 {
+            // Global section
+            let count = wr_read_u32_leb(mut r)?.to_u64()
+            for _ in 0..count {
+                let val_type = parse_val_type(wr_read_u8(mut r)?)?
+                let mut_flag = wr_read_u8(mut r)?
+                if mut_flag != 0u8 && mut_flag != 1u8 {
+                    fail CircleWasmError { code: "wasm_global", msg: "invalid global mutability byte" }
+                }
+                let init_val = parse_const_init_expr(mut r)?
+                globals.push(CircleWasmGlobal { val_type, is_mut: mut_flag == 1u8, init_val })
+            }
+        } else if sec_id == 7u8 {
+            // Export section
+            let count = wr_read_u32_leb(mut r)?.to_u64()
+            let seen_names: Set<str> = Set.new()
+            for _ in 0..count {
+                let name = wr_read_str(mut r)?
+                if !seen_names.insert(name.clone()) {
+                    fail CircleWasmError { code: "wasm_export", msg: "duplicate export name: $name" }
+                }
+                let kind_b = wr_read_u8(mut r)?
+                let kind = if kind_b == 0u8 {
+                    CircleWasmExportKind.Func
+                } else if kind_b == 1u8 {
+                    CircleWasmExportKind.Table
+                } else if kind_b == 2u8 {
+                    CircleWasmExportKind.Memory
+                } else if kind_b == 3u8 {
+                    CircleWasmExportKind.Global
+                } else {
+                    fail CircleWasmError { code: "wasm_export", msg: "invalid export kind: $kind_b" }
+                }
+                let index = wr_read_u32_leb(mut r)?
+                exports.push(CircleWasmExport { name, kind, index })
+            }
+        } else if sec_id == 10u8 {
+            // Code section
+            let count = wr_read_u32_leb(mut r)?.to_u64()
+            for _ in 0..count {
+                let body_size = wr_read_u32_leb(mut r)?.to_u64()
+                let body_end = r.pos + body_size
+                if body_end > sec_end {
+                    fail CircleWasmError { code: "wasm_code", msg: "function body exceeds code section" }
+                }
+                let local_decl_count = wr_read_u32_leb(mut r)?.to_u64()
+                let locals: Vec<CircleWasmValType> = []
+                for _ in 0..local_decl_count {
+                    let n = wr_read_u32_leb(mut r)?.to_u64()
+                    let vt = parse_val_type(wr_read_u8(mut r)?)?
+                    for _ in 0..n {
+                        locals.push(vt)
+                    }
+                }
+                let code_len = body_end - r.pos
+                let code = wr_read_bytes(mut r, code_len)?
+                bodies.push(CircleWasmFuncBody { locals: move locals, code: move code })
+            }
+        } else if sec_id == 11u8 {
+            // Data section
+            let count = wr_read_u32_leb(mut r)?.to_u64()
+            for _ in 0..count {
+                let mode = wr_read_u32_leb(mut r)?
+                if mode != 0u32 {
+                    fail CircleWasmError { code: "wasm_data", msg: "only active memory 0 data segments supported" }
+                }
+                let off_i64 = parse_const_init_expr(mut r)?
+                if off_i64 < 0 {
+                    fail CircleWasmError { code: "wasm_data", msg: "negative data segment offset" }
+                }
+                let dlen = wr_read_u32_leb(mut r)?.to_u64()
+                let dbytes = wr_read_bytes(mut r, dlen)?
+                data_segments.push(CircleWasmDataSegment { offset: off_i64.to_u32(), bytes: move dbytes })
+            }
+        } else {
+            fail CircleWasmError { code: "wasm_section", msg: "unsupported wasm section id: $sec_id" }
+        }
+        if r.pos != sec_end {
+            fail CircleWasmError { code: "wasm_section", msg: "section $sec_id length mismatch" }
+        }
+    }
+
+    if func_type_indices.len() != bodies.len() {
+        fail CircleWasmError { code: "wasm_validate", msg: "function and code section counts differ" }
+    }
+
+    let total_funcs = imports.len() + func_type_indices.len()
+    for i in 0..exports.len() {
+        if exports[i].kind == .Func && exports[i].index.to_u64() >= total_funcs {
+            fail CircleWasmError { code: "wasm_export", msg: "exported func index out of range" }
+        }
+    }
+
+    CircleWasmModule {
+        types: move types
+        imports: move imports
+        func_type_indices: move func_type_indices
+        has_memory
+        mem_min_pages
+        mem_max_pages
+        globals: move globals
+        exports: move exports
+        bodies: move bodies
+        data_segments: move data_segments
+    }
+}
+
+// --- OCWR1 / OCWS1 Codec (circle_wasm_codec.ml) ---
+
+@derive(Eq, Show)
+pub enum CircleWasmCodecParam {
+    Null
+    Bool(bool)
+    Int(str)
+    Str(str)
+}
+
+@derive(Eq, Show)
+pub enum CircleWasmCodecResponse {
+    Null
+    Bool(bool)
+    Int(str)
+    Str(str)
+}
+
+pub fn circle_wasm_encode_request(method_name: str, params: Vec<CircleWasmCodecParam>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str(CIRCLE_WASM_CODEC_REQ_MAGIC)
+    out.push_u16_be(method_name.len().to_u16())
+    out.push_str(method_name)
+    out.push_u16_be(params.len().to_u16())
+    for i in 0..params.len() {
+        match params[i] {
+            .Null => {
+                out.push_byte(0u8)
+                out.push_u32_be(0u32)
+            }
+            .Bool(b) => {
+                out.push_byte(if b { 2u8 } else { 1u8 })
+                out.push_u32_be(0u32)
+            }
+            .Int(s) => {
+                out.push_byte(3u8)
+                out.push_u32_be(s.len().to_u32())
+                out.push_str(s)
+            }
+            .Str(s) => {
+                out.push_byte(4u8)
+                out.push_u32_be(s.len().to_u32())
+                out.push_str(s)
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn circle_wasm_encode_response(resp: CircleWasmCodecResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str(CIRCLE_WASM_CODEC_RESP_MAGIC)
+    match resp {
+        .Null => {
+            out.push_byte(0u8)
+            out.push_u32_be(0u32)
+        }
+        .Bool(b) => {
+            out.push_byte(if b { 2u8 } else { 1u8 })
+            out.push_u32_be(0u32)
+        }
+        .Int(s) => {
+            out.push_byte(3u8)
+            out.push_u32_be(s.len().to_u32())
+            out.push_str(s)
+        }
+        .Str(s) => {
+            out.push_byte(4u8)
+            out.push_u32_be(s.len().to_u32())
+            out.push_str(s)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn circle_wasm_decode_response(raw: [u8]) -> CircleWasmCodecResponse fails { CircleWasmError } {
+    if raw.len() < 10 {
+        fail CircleWasmError { code: "codec_short", msg: "wasm response too short" }
+    }
+    let magic = std.text.from_utf8_slice(raw[0..5]) catch {
+        std.Malformed { .. } => fail CircleWasmError { code: "codec_magic", msg: "invalid wasm response magic" }
+    }
+    if magic != CIRCLE_WASM_CODEC_RESP_MAGIC {
+        fail CircleWasmError { code: "codec_magic", msg: "invalid wasm response magic" }
+    }
+    let tag = raw[5]
+    let plen = (raw[6].to_u32() << 24)
+        | (raw[7].to_u32() << 16)
+        | (raw[8].to_u32() << 8)
+        | raw[9].to_u32()
+    if 10 + plen.to_u64() != raw.len() {
+        fail CircleWasmError { code: "codec_framing", msg: "invalid wasm response framing" }
+    }
+    let payload = std.text.from_utf8_slice(raw[10..raw.len()]) catch {
+        std.Malformed { .. } => fail CircleWasmError { code: "codec_utf8", msg: "invalid utf-8 response payload" }
+    }
+    if tag == 0u8 { return .Null }
+    if tag == 1u8 { return .Bool(false) }
+    if tag == 2u8 { return .Bool(true) }
+    if tag == 3u8 { return .Int(payload) }
+    if tag == 4u8 { return .Str(payload) }
+    fail CircleWasmError { code: "codec_tag", msg: "unsupported wasm response tag: $tag" }
+}
+
+// --- HFHE Transcript Commitment (circle_hfhe_transcript.ml) ---
+
+@derive(Eq, Show)
+pub struct CircleWasmHfheEntry {
+    pub method_name: str
+    pub request_hash: str
+    pub response_hash: str
+    pub result: Option<bool>
+}
+
+pub fn circle_wasm_is_hfhe_verify_method(name: str) -> bool {
+    name == "fhe_verify_zero" || name == "fhe_verify_range" || name == "fhe_verify_keyed"
+}
+
+pub fn circle_wasm_validate_hfhe_transcript(entries: Vec<CircleWasmHfheEntry>) fails { CircleWasmError } {
+    if entries.len() > CIRCLE_WASM_MAX_HFHE_ENTRIES {
+        fail CircleWasmError { code: "circle_hfhe_transcript_limit", msg: "hfhe transcript exceeds 16 entries" }
+    }
+    let verifiers: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.method_name.is_empty() || e.method_name.len() > 64 {
+            fail CircleWasmError { code: "circle_hfhe_transcript_invalid", msg: "invalid hfhe method_name" }
+        }
+        if e.request_hash.len() != 64 || !std.enc.is_lower_hex(e.request_hash) {
+            fail CircleWasmError { code: "circle_hfhe_transcript_invalid", msg: "invalid hfhe request_hash" }
+        }
+        if e.response_hash.len() != 64 || !std.enc.is_lower_hex(e.response_hash) {
+            fail CircleWasmError { code: "circle_hfhe_transcript_invalid", msg: "invalid hfhe response_hash" }
+        }
+        let is_v = circle_wasm_is_hfhe_verify_method(e.method_name)
+        if is_v != e.result.is_some() {
+            fail CircleWasmError { code: "circle_hfhe_transcript_invalid", msg: "hfhe result presence mismatch" }
+        }
+        if is_v {
+            verifiers += 1
+        }
+    }
+    if verifiers > CIRCLE_WASM_MAX_HFHE_VERIFIERS {
+        fail CircleWasmError { code: "circle_hfhe_verifier_limit", msg: "hfhe verifiers exceed limit of 2" }
+    }
+}
+
+priv fn push_wasm_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: true, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+pub fn circle_wasm_hfhe_transcript_hash(entries: Vec<CircleWasmHfheEntry>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("octra:circle_hfhe_transcript:v1")
+    out.push_byte(0u8)
+    out.push_str("{\"schema\":\"")
+    out.push_str(CIRCLE_WASM_HFHE_SCHEMA)
+    out.push_str("\",\"entries\":[")
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let e = entries[i]
+        out.push_str("{\"method\":")
+        push_wasm_json_str(mut out, e.method_name)
+        out.push_str(",\"request_hash\":")
+        push_wasm_json_str(mut out, e.request_hash)
+        out.push_str(",\"response_hash\":")
+        push_wasm_json_str(mut out, e.response_hash)
+        out.push_str(",\"result\":")
+        match e.result {
+            .None => out.push_str("null")
+            .Some(b) => out.push_str(if b { "true" } else { "false" })
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.enc.hex_32(std.crypto.sha256(out.view_of()))
+}
+
+// --- Deterministic Metered Interpreter + Octra Host ABI ---
+
+pub struct CircleWasmHostEnv {
+    pub circle_id: str
+    pub caller: str
+    pub origin: str
+    pub epoch: u64
+    pub call_value: u64
+    pub balance: u64
+    pub state: Map<str, Vec<u8>>
+    pub events: Vec<str>
+    pub hfhe_transcript: Vec<CircleWasmHfheEntry>
+    pub fuel_limit: u64
+    pub fuel_used: u64
+}
+
+pub struct CircleWasmExecResult {
+    pub results: Vec<CircleWasmVal>
+    pub fuel_used: u64
+    pub events: Vec<str>
+    pub transcript_hash: str
+}
+
+priv struct WasmVmState {
+    pub memory: Vec<u8>
+    pub mem_max_pages: u32
+    pub globals: Vec<i64>
+}
+
+priv fn charge_fuel(mut env: CircleWasmHostEnv, cost: u64) fails { CircleWasmError } {
+    env.fuel_used += cost
+    if env.fuel_used > env.fuel_limit {
+        fail CircleWasmError { code: "out_of_fuel", msg: "wasm execution exceeded fuel limit ${env.fuel_limit}" }
+    }
+}
+
+priv fn mem_read_slice(mem: Vec<u8>, ptr: u64, len: u64) -> Vec<u8> fails { CircleWasmError } {
+    if ptr + len > mem.len() || ptr + len < ptr {
+        fail CircleWasmError { code: "wasm_oob", msg: "memory read out of bounds" }
+    }
+    mem.slice(ptr, ptr + len)
+}
+
+priv fn mem_write_slice(mut mem: Vec<u8>, ptr: u64, src: [u8]) fails { CircleWasmError } {
+    if ptr + src.len() > mem.len() || ptr + src.len() < ptr {
+        fail CircleWasmError { code: "wasm_oob", msg: "memory write out of bounds" }
+    }
+    for i in 0..src.len() {
+        mem[ptr + i] = src[i]
+    }
+}
+
+priv fn mem_read_u32_le(mem: Vec<u8>, ptr: u64) -> u32 fails { CircleWasmError } {
+    if ptr + 4 > mem.len() {
+        fail CircleWasmError { code: "wasm_oob", msg: "i32.load out of bounds" }
+    }
+    mem[ptr].to_u32()
+        | (mem[ptr + 1].to_u32() << 8)
+        | (mem[ptr + 2].to_u32() << 16)
+        | (mem[ptr + 3].to_u32() << 24)
+}
+
+priv fn mem_write_u32_le(mut mem: Vec<u8>, ptr: u64, val: u32) fails { CircleWasmError } {
+    if ptr + 4 > mem.len() {
+        fail CircleWasmError { code: "wasm_oob", msg: "i32.store out of bounds" }
+    }
+    mem[ptr] = (val & 0xffu32).to_u8()
+    mem[ptr + 1] = ((val >> 8) & 0xffu32).to_u8()
+    mem[ptr + 2] = ((val >> 16) & 0xffu32).to_u8()
+    mem[ptr + 3] = ((val >> 24) & 0xffu32).to_u8()
+}
+
+priv fn mem_read_u64_le(mem: Vec<u8>, ptr: u64) -> u64 fails { CircleWasmError } {
+    if ptr + 8 > mem.len() {
+        fail CircleWasmError { code: "wasm_oob", msg: "i64.load out of bounds" }
+    }
+    mem[ptr].to_u64()
+        | (mem[ptr + 1].to_u64() << 8)
+        | (mem[ptr + 2].to_u64() << 16)
+        | (mem[ptr + 3].to_u64() << 24)
+        | (mem[ptr + 4].to_u64() << 32)
+        | (mem[ptr + 5].to_u64() << 40)
+        | (mem[ptr + 6].to_u64() << 48)
+        | (mem[ptr + 7].to_u64() << 56)
+}
+
+priv fn mem_write_u64_le(mut mem: Vec<u8>, ptr: u64, val: u64) fails { CircleWasmError } {
+    if ptr + 8 > mem.len() {
+        fail CircleWasmError { code: "wasm_oob", msg: "i64.store out of bounds" }
+    }
+    for i in 0..8u64 {
+        mem[ptr + i] = ((val >> (i * 8)) & 0xffu64).to_u8()
+    }
+}
+
+priv fn val_to_i32(v: CircleWasmVal) -> i32 fails { CircleWasmError } {
+    match v {
+        .I32(n) => n
+        .I64(_) => fail CircleWasmError { code: "wasm_type", msg: "expected i32 on stack" }
+    }
+}
+
+priv fn val_to_i64(v: CircleWasmVal) -> i64 fails { CircleWasmError } {
+    match v {
+        .I64(n) => n
+        .I32(_) => fail CircleWasmError { code: "wasm_type", msg: "expected i64 on stack" }
+    }
+}
+
+priv fn pop_val(mut stack: Vec<CircleWasmVal>) -> CircleWasmVal fails { CircleWasmError } {
+    stack.pop() catch {
+        NotFound { .. } => fail CircleWasmError { code: "wasm_stack_underflow", msg: "wasm value stack underflow" }
+    }
+}
+
+priv fn pop_i32(mut stack: Vec<CircleWasmVal>) -> i32 fails { CircleWasmError } {
+    val_to_i32(pop_val(mut stack)?)?
+}
+
+priv fn pop_i64(mut stack: Vec<CircleWasmVal>) -> i64 fails { CircleWasmError } {
+    val_to_i64(pop_val(mut stack)?)?
+}
+
+@overflow(wrap)
+priv fn wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+@overflow(wrap)
+priv fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+@overflow(wrap)
+priv fn wrap_mul_i32(a: i32, b: i32) -> i32 { a * b }
+@overflow(wrap)
+priv fn wrap_add_i64(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn wrap_sub_i64(a: i64, b: i64) -> i64 { a - b }
+@overflow(wrap)
+priv fn wrap_mul_i64(a: i64, b: i64) -> i64 { a * b }
+
+pub fn circle_wasm_is_allowed_host_import(module_name: str, field_name: str) -> bool {
+    if module_name != "octra" && module_name != "env" {
+        return false
+    }
+    field_name == "state_get"
+        || field_name == "state_set"
+        || field_name == "state_delete"
+        || field_name == "caller"
+        || field_name == "origin"
+        || field_name == "epoch"
+        || field_name == "call_value"
+        || field_name == "balance"
+        || field_name == "emit_event"
+        || field_name == "sha256"
+        || field_name == "hfhe_record"
+}
+
+priv fn invoke_host_import(
+    imp: CircleWasmImport,
+    args: Vec<CircleWasmVal>,
+    mut vm: WasmVmState,
+    mut env: CircleWasmHostEnv,
+) -> Option<CircleWasmVal> fails { CircleWasmError } {
+    if !circle_wasm_is_allowed_host_import(imp.module_name, imp.field_name) {
+        fail CircleWasmError { code: "wasm_host_denied", msg: "disallowed host import ${imp.module_name}.${imp.field_name}" }
+    }
+    let name = imp.field_name
+    if name == "state_get" {
+        if args.len() != 4 { fail CircleWasmError { code: "wasm_host_arity", msg: "state_get expects 4 args" } }
+        let kptr = val_to_i32(args[0])?.to_u32().to_u64()
+        let klen = val_to_i32(args[1])?.to_u32().to_u64()
+        let optr = val_to_i32(args[2])?.to_u32().to_u64()
+        let ocap = val_to_i32(args[3])?.to_u32().to_u64()
+        charge_fuel(mut env, 50 + klen)?
+        let kbytes = mem_read_slice(vm.memory, kptr, klen)?
+        let key = std.text.from_utf8(kbytes) catch {
+            std.Malformed { .. } => fail CircleWasmError { code: "wasm_host_utf8", msg: "state_get key not utf-8" }
+        }
+        match env.state.lookup(key) {
+            .None => return .Some(.I32(-1i32))
+            .Some(val) => {
+                if val.len() > ocap {
+                    return .Some(.I32(-2i32))
+                }
+                charge_fuel(mut env, val.len())?
+                mem_write_slice(mut vm.memory, optr, val.view_of())?
+                return .Some(.I32(val.len().to_i32()))
+            }
+        }
+    }
+    if name == "state_set" {
+        if args.len() != 4 { fail CircleWasmError { code: "wasm_host_arity", msg: "state_set expects 4 args" } }
+        let kptr = val_to_i32(args[0])?.to_u32().to_u64()
+        let klen = val_to_i32(args[1])?.to_u32().to_u64()
+        let vptr = val_to_i32(args[2])?.to_u32().to_u64()
+        let vlen = val_to_i32(args[3])?.to_u32().to_u64()
+        charge_fuel(mut env, 100 + klen + vlen)?
+        let kbytes = mem_read_slice(vm.memory, kptr, klen)?
+        let key = std.text.from_utf8(kbytes) catch {
+            std.Malformed { .. } => fail CircleWasmError { code: "wasm_host_utf8", msg: "state_set key not utf-8" }
+        }
+        if is_reserved_circle_storage_key(key) {
+            fail CircleWasmError { code: "circle_runtime_reserved_storage_key", msg: "reserved key write denied: $key" }
+        }
+        let val = mem_read_slice(vm.memory, vptr, vlen)?
+        env.state.insert(move key, move val)
+        return .Some(.I32(0i32))
+    }
+    if name == "state_delete" {
+        if args.len() != 2 { fail CircleWasmError { code: "wasm_host_arity", msg: "state_delete expects 2 args" } }
+        let kptr = val_to_i32(args[0])?.to_u32().to_u64()
+        let klen = val_to_i32(args[1])?.to_u32().to_u64()
+        charge_fuel(mut env, 50 + klen)?
+        let kbytes = mem_read_slice(vm.memory, kptr, klen)?
+        let key = std.text.from_utf8(kbytes) catch {
+            std.Malformed { .. } => fail CircleWasmError { code: "wasm_host_utf8", msg: "state_delete key not utf-8" }
+        }
+        if is_reserved_circle_storage_key(key) {
+            fail CircleWasmError { code: "circle_runtime_reserved_storage_key", msg: "reserved key delete denied: $key" }
+        }
+        let existed = env.state.remove(key).is_some()
+        return .Some(.I32(if existed { 1i32 } else { 0i32 }))
+    }
+    if name == "caller" || name == "origin" {
+        if args.len() != 2 { fail CircleWasmError { code: "wasm_host_arity", msg: "$name expects 2 args" } }
+        let optr = val_to_i32(args[0])?.to_u32().to_u64()
+        let ocap = val_to_i32(args[1])?.to_u32().to_u64()
+        let src_str = if name == "caller" { env.caller } else { env.origin }
+        let bytes = std.bytes.of_str(src_str)
+        charge_fuel(mut env, 25 + bytes.len())?
+        if bytes.len() > ocap {
+            return .Some(.I32(-2i32))
+        }
+        mem_write_slice(mut vm.memory, optr, bytes.view_of())?
+        return .Some(.I32(bytes.len().to_i32()))
+    }
+    if name == "epoch" {
+        charge_fuel(mut env, 10)?
+        return .Some(.I64(env.epoch.to_i64()))
+    }
+    if name == "call_value" {
+        charge_fuel(mut env, 10)?
+        return .Some(.I64(env.call_value.to_i64()))
+    }
+    if name == "balance" {
+        charge_fuel(mut env, 10)?
+        return .Some(.I64(env.balance.to_i64()))
+    }
+    if name == "emit_event" {
+        if args.len() != 2 { fail CircleWasmError { code: "wasm_host_arity", msg: "emit_event expects 2 args" } }
+        let ptr = val_to_i32(args[0])?.to_u32().to_u64()
+        let len = val_to_i32(args[1])?.to_u32().to_u64()
+        charge_fuel(mut env, 50 + len)?
+        let raw = mem_read_slice(vm.memory, ptr, len)?
+        let ev = std.text.from_utf8(raw) catch {
+            std.Malformed { .. } => fail CircleWasmError { code: "wasm_host_utf8", msg: "emit_event not utf-8" }
+        }
+        let idx = env.events.len().to_i32()
+        env.events.push(move ev)
+        return .Some(.I32(idx))
+    }
+    if name == "sha256" {
+        if args.len() != 3 { fail CircleWasmError { code: "wasm_host_arity", msg: "sha256 expects 3 args" } }
+        let iptr = val_to_i32(args[0])?.to_u32().to_u64()
+        let ilen = val_to_i32(args[1])?.to_u32().to_u64()
+        let optr = val_to_i32(args[2])?.to_u32().to_u64()
+        charge_fuel(mut env, 100 + ilen)?
+        let input = mem_read_slice(vm.memory, iptr, ilen)?
+        let digest = std.crypto.sha256(input.view_of())
+        let dv: Vec<u8> = Vec.with_capacity(32)
+        for i in 0..32u64 {
+            dv.push(digest[i])
+        }
+        mem_write_slice(mut vm.memory, optr, dv.view_of())?
+        return .Some(.I32(32i32))
+    }
+    if name == "hfhe_record" {
+        if args.len() != 7 { fail CircleWasmError { code: "wasm_host_arity", msg: "hfhe_record expects 7 args" } }
+        let mptr = val_to_i32(args[0])?.to_u32().to_u64()
+        let mlen = val_to_i32(args[1])?.to_u32().to_u64()
+        let rqptr = val_to_i32(args[2])?.to_u32().to_u64()
+        let rqlen = val_to_i32(args[3])?.to_u32().to_u64()
+        let rsptr = val_to_i32(args[4])?.to_u32().to_u64()
+        let rslen = val_to_i32(args[5])?.to_u32().to_u64()
+        let res_flag = val_to_i32(args[6])?
+        charge_fuel(mut env, 200 + mlen + rqlen + rslen)?
+        let mbytes = mem_read_slice(vm.memory, mptr, mlen)?
+        let method_name = std.text.from_utf8(mbytes) catch {
+            std.Malformed { .. } => fail CircleWasmError { code: "wasm_host_utf8", msg: "hfhe method not utf-8" }
+        }
+        let rq = mem_read_slice(vm.memory, rqptr, rqlen)?
+        let rs = mem_read_slice(vm.memory, rsptr, rslen)?
+        let res_opt: Option<bool> = if res_flag < 0i32 { .None } else { .Some(res_flag != 0i32) }
+        env.hfhe_transcript.push(CircleWasmHfheEntry {
+            method_name
+            request_hash: std.enc.hex_32(std.crypto.sha256(rq.view_of()))
+            response_hash: std.enc.hex_32(std.crypto.sha256(rs.view_of()))
+            result: res_opt
+        })
+        circle_wasm_validate_hfhe_transcript(env.hfhe_transcript)?
+        return .Some(.I32(env.hfhe_transcript.len().to_i32()))
+    }
+    fail CircleWasmError { code: "wasm_host_unknown", msg: "unknown host import $name" }
+}
+
+// Pre-scan structured control flow targets (block/loop/if/else/end) for O(1) branching.
+@derive(Copy, Eq, Show)
+priv enum BlockKind {
+    Block
+    Loop
+    If
+}
+
+@derive(Copy, Eq, Show)
+priv struct ControlFrame {
+    pub kind: BlockKind
+    pub start_pc: u64
+    pub else_pc: u64
+    pub end_pc: u64
+    pub stack_height: u64
+    pub arity: u64
+}
+
+priv fn skip_leb(code: [u8], start: u64) -> u64 fails { CircleWasmError } {
+    let p = start
+    while p < code.len() {
+        let b = code[p]
+        p += 1
+        if (b & 0x80u8) == 0u8 {
+            return p
+        }
+    }
+    fail CircleWasmError { code: "wasm_eof", msg: "truncated immediate leb128" }
+}
+
+priv fn build_jump_tables(code: [u8]) -> (Map<u64, u64>, Map<u64, u64>) fails { CircleWasmError } {
+    let end_map: Map<u64, u64> = Map.new()
+    let else_map: Map<u64, u64> = Map.new()
+    let open_pcs: Vec<u64> = []
+    let p: u64 = 0
+    while p < code.len() {
+        let pc = p
+        let op = code[p]
+        p += 1
+        if op == 0x02u8 || op == 0x03u8 || op == 0x04u8 {
+            // block / loop / if: 1-byte blocktype (0x40, 0x7f, 0x7e)
+            if p >= code.len() {
+                fail CircleWasmError { code: "wasm_eof", msg: "truncated blocktype" }
+            }
+            p += 1
+            open_pcs.push(pc)
+        } else if op == 0x05u8 {
+            // else
+            if open_pcs.len() == 0 {
+                fail CircleWasmError { code: "wasm_control", msg: "unmatched else" }
+            }
+            let top_pc = open_pcs[open_pcs.len() - 1]
+            else_map.insert(top_pc, pc)
+        } else if op == 0x0bu8 {
+            // end
+            if open_pcs.len() > 0 {
+                let top_pc = open_pcs.pop() catch { NotFound { .. } => 0 }
+                end_map.insert(top_pc, pc)
+            }
+        } else if op == 0x0cu8 || op == 0x0du8 || op == 0x10u8
+            || op == 0x20u8 || op == 0x21u8 || op == 0x22u8
+            || op == 0x23u8 || op == 0x24u8
+            || op == 0x41u8 || op == 0x42u8
+        {
+            p = skip_leb(code, p)?
+        } else if op == 0x28u8 || op == 0x29u8 || op == 0x2du8
+            || op == 0x36u8 || op == 0x37u8 || op == 0x3au8
+        {
+            // memarg: align + offset
+            p = skip_leb(code, p)?
+            p = skip_leb(code, p)?
+        } else if op == 0x3fu8 || op == 0x40u8 {
+            // memory.size / memory.grow: 1-byte reserved 0x00
+            p += 1
+        }
+    }
+    (move end_map, move else_map)
+}
+
+priv fn eval_func(
+    module: CircleWasmModule,
+    func_idx: u32,
+    args: Vec<CircleWasmVal>,
+    mut vm: WasmVmState,
+    mut env: CircleWasmHostEnv,
+    depth: u64,
+) -> Vec<CircleWasmVal> fails { CircleWasmError } {
+    if depth >= CIRCLE_WASM_MAX_CALL_DEPTH {
+        fail CircleWasmError { code: "wasm_stack_overflow", msg: "max call depth exceeded" }
+    }
+    let idx = func_idx.to_u64()
+    if idx < module.imports.len() {
+        let imp = module.imports[idx]
+        let res = invoke_host_import(imp, args, mut vm, mut env)?
+        let out: Vec<CircleWasmVal> = []
+        if res is .Some(v) {
+            out.push(v)
+        }
+        return out
+    }
+    let local_idx = idx - module.imports.len()
+    if local_idx >= module.bodies.len() {
+        fail CircleWasmError { code: "wasm_func", msg: "function index $func_idx out of range" }
+    }
+    let type_idx = module.func_type_indices[local_idx].to_u64()
+    let ftype = module.types[type_idx]
+    if args.len() != ftype.params.len() {
+        fail CircleWasmError { code: "wasm_arity", msg: "argument count mismatch" }
+    }
+    let body = module.bodies[local_idx]
+    let locals: Vec<CircleWasmVal> = Vec.with_capacity(args.len() + body.locals.len())
+    for i in 0..args.len() {
+        locals.push(args[i])
+    }
+    for i in 0..body.locals.len() {
+        match body.locals[i] {
+            .I32 => locals.push(.I32(0i32))
+            .I64 => locals.push(.I64(0i64))
+        }
+    }
+
+    let code = body.code.view_of()
+    let (end_map, else_map) = build_jump_tables(code)?
+    let stack: Vec<CircleWasmVal> = []
+    let frames: Vec<ControlFrame> = []
+    let r = wr_new(code)
+
+    while r.pos < r.data.len() {
+        charge_fuel(mut env, 1)?
+        let pc = r.pos
+        let op = wr_read_u8(mut r)?
+
+        if op == 0x00u8 {
+            // unreachable
+            fail CircleWasmError { code: "wasm_trap", msg: "executed unreachable instruction" }
+        } else if op == 0x01u8 {
+            // nop
+        } else if op == 0x02u8 || op == 0x03u8 || op == 0x04u8 {
+            let bt = wr_read_u8(mut r)?
+            let arity: u64 = if bt == 0x40u8 { 0 } else { 1 }
+            let end_pc = end_map.lookup(pc) ?? (r.data.len() - 1)
+            let else_pc = else_map.lookup(pc) ?? 0
+            if op == 0x04u8 {
+                let cond = pop_i32(mut stack)?
+                if cond == 0i32 {
+                    if else_pc > 0 {
+                        frames.push(ControlFrame {
+                            kind: .If
+                            start_pc: r.pos
+                            else_pc
+                            end_pc
+                            stack_height: stack.len()
+                            arity
+                        })
+                        r.pos = else_pc + 1
+                    } else {
+                        r.pos = end_pc + 1
+                    }
+                } else {
+                    frames.push(ControlFrame {
+                        kind: .If
+                        start_pc: r.pos
+                        else_pc
+                        end_pc
+                        stack_height: stack.len()
+                        arity
+                    })
+                }
+            } else {
+                let kind = if op == 0x02u8 { BlockKind.Block } else { BlockKind.Loop }
+                frames.push(ControlFrame {
+                    kind
+                    start_pc: r.pos
+                    else_pc: 0
+                    end_pc
+                    stack_height: stack.len()
+                    arity
+                })
+            }
+        } else if op == 0x05u8 {
+            // else (reached from end of then-branch): jump to end
+            let f = frames.pop() catch {
+                NotFound { .. } => fail CircleWasmError { code: "wasm_control", msg: "unmatched else" }
+            }
+            r.pos = f.end_pc + 1
+        } else if op == 0x0bu8 {
+            // end
+            if frames.len() > 0 {
+                let _ = frames.pop() catch { NotFound { .. } => break }
+            } else {
+                break
+            }
+        } else if op == 0x0cu8 || op == 0x0du8 {
+            // br / br_if
+            let label = wr_read_u32_leb(mut r)?.to_u64()
+            let do_br = if op == 0x0cu8 { true } else { pop_i32(mut stack)? != 0i32 }
+            if do_br {
+                if label == frames.len() {
+                    // Branch out of function body (acts like return)
+                    break
+                }
+                if label > frames.len() {
+                    fail CircleWasmError { code: "wasm_control", msg: "branch label out of range" }
+                }
+                let target_idx = frames.len() - 1 - label
+                let target = frames[target_idx]
+                let keep_arity: u64 = if target.kind == .Loop { 0 } else { target.arity }
+                let carried: Vec<CircleWasmVal> = []
+                for _ in 0..keep_arity {
+                    carried.push(pop_val(mut stack)?)
+                }
+                while stack.len() > target.stack_height {
+                    let _ = stack.pop() catch { NotFound { .. } => break }
+                }
+                let ci = carried.len()
+                while ci > 0 {
+                    ci -= 1
+                    stack.push(carried[ci])
+                }
+                if target.kind == .Loop {
+                    while frames.len() > target_idx + 1 {
+                        let _ = frames.pop() catch { NotFound { .. } => break }
+                    }
+                    r.pos = target.start_pc
+                } else {
+                    while frames.len() > target_idx {
+                        let _ = frames.pop() catch { NotFound { .. } => break }
+                    }
+                    r.pos = target.end_pc + 1
+                }
+            }
+        } else if op == 0x0fu8 {
+            // return
+            break
+        } else if op == 0x10u8 {
+            // call
+            let callee = wr_read_u32_leb(mut r)?
+            let callee_u64 = callee.to_u64()
+            let callee_tidx = if callee_u64 < module.imports.len() {
+                module.imports[callee_u64].type_idx.to_u64()
+            } else {
+                let li = callee_u64 - module.imports.len()
+                if li >= module.func_type_indices.len() {
+                    fail CircleWasmError { code: "wasm_func", msg: "call target out of range" }
+                }
+                module.func_type_indices[li].to_u64()
+            }
+            let ctype = module.types[callee_tidx]
+            let nparams = ctype.params.len()
+            let rev_args: Vec<CircleWasmVal> = Vec.with_capacity(nparams)
+            for _ in 0..nparams {
+                rev_args.push(pop_val(mut stack)?)
+            }
+            let cargs: Vec<CircleWasmVal> = Vec.with_capacity(nparams)
+            let k = nparams
+            while k > 0 {
+                k -= 1
+                cargs.push(rev_args[k])
+            }
+            let res = eval_func(module, callee, cargs, mut vm, mut env, depth + 1)?
+            for i in 0..res.len() {
+                stack.push(res[i])
+            }
+        } else if op == 0x1au8 {
+            // drop
+            let _ = pop_val(mut stack)?
+        } else if op == 0x1bu8 {
+            // select
+            let c = pop_i32(mut stack)?
+            let v2 = pop_val(mut stack)?
+            let v1 = pop_val(mut stack)?
+            stack.push(if c != 0i32 { v1 } else { v2 })
+        } else if op == 0x20u8 {
+            // local.get
+            let li = wr_read_u32_leb(mut r)?.to_u64()
+            if li >= locals.len() { fail CircleWasmError { code: "wasm_local", msg: "local index out of range" } }
+            stack.push(locals[li])
+        } else if op == 0x21u8 {
+            // local.set
+            let li = wr_read_u32_leb(mut r)?.to_u64()
+            if li >= locals.len() { fail CircleWasmError { code: "wasm_local", msg: "local index out of range" } }
+            locals[li] = pop_val(mut stack)?
+        } else if op == 0x22u8 {
+            // local.tee
+            let li = wr_read_u32_leb(mut r)?.to_u64()
+            if li >= locals.len() { fail CircleWasmError { code: "wasm_local", msg: "local index out of range" } }
+            let v = pop_val(mut stack)?
+            locals[li] = v
+            stack.push(v)
+        } else if op == 0x23u8 {
+            // global.get
+            let gi = wr_read_u32_leb(mut r)?.to_u64()
+            if gi >= vm.globals.len() { fail CircleWasmError { code: "wasm_global", msg: "global index out of range" } }
+            match module.globals[gi].val_type {
+                .I32 => stack.push(.I32(vm.globals[gi].to_i32()))
+                .I64 => stack.push(.I64(vm.globals[gi]))
+            }
+        } else if op == 0x24u8 {
+            // global.set
+            let gi = wr_read_u32_leb(mut r)?.to_u64()
+            if gi >= vm.globals.len() { fail CircleWasmError { code: "wasm_global", msg: "global index out of range" } }
+            if !module.globals[gi].is_mut { fail CircleWasmError { code: "wasm_global", msg: "immutable global set" } }
+            match module.globals[gi].val_type {
+                .I32 => vm.globals[gi] = pop_i32(mut stack)?.to_i64()
+                .I64 => vm.globals[gi] = pop_i64(mut stack)?
+            }
+        } else if op == 0x28u8 {
+            // i32.load
+            let _ = wr_read_u32_leb(mut r)?
+            let off = wr_read_u32_leb(mut r)?.to_u64()
+            let base = pop_i32(mut stack)?.to_u32().to_u64()
+            charge_fuel(mut env, 2)?
+            let v = mem_read_u32_le(vm.memory, base + off)?
+            stack.push(.I32(v.to_i32()))
+        } else if op == 0x29u8 {
+            // i64.load
+            let _ = wr_read_u32_leb(mut r)?
+            let off = wr_read_u32_leb(mut r)?.to_u64()
+            let base = pop_i32(mut stack)?.to_u32().to_u64()
+            charge_fuel(mut env, 2)?
+            let v = mem_read_u64_le(vm.memory, base + off)?
+            stack.push(.I64(v.to_i64()))
+        } else if op == 0x2du8 {
+            // i32.load8_u
+            let _ = wr_read_u32_leb(mut r)?
+            let off = wr_read_u32_leb(mut r)?.to_u64()
+            let base = pop_i32(mut stack)?.to_u32().to_u64()
+            charge_fuel(mut env, 2)?
+            let addr = base + off
+            if addr >= vm.memory.len() { fail CircleWasmError { code: "wasm_oob", msg: "i32.load8_u out of bounds" } }
+            stack.push(.I32(vm.memory[addr].to_i32()))
+        } else if op == 0x36u8 {
+            // i32.store
+            let _ = wr_read_u32_leb(mut r)?
+            let off = wr_read_u32_leb(mut r)?.to_u64()
+            let val = pop_i32(mut stack)?.to_u32()
+            let base = pop_i32(mut stack)?.to_u32().to_u64()
+            charge_fuel(mut env, 2)?
+            mem_write_u32_le(mut vm.memory, base + off, val)?
+        } else if op == 0x37u8 {
+            // i64.store
+            let _ = wr_read_u32_leb(mut r)?
+            let off = wr_read_u32_leb(mut r)?.to_u64()
+            let val = pop_i64(mut stack)?.to_u64()
+            let base = pop_i32(mut stack)?.to_u32().to_u64()
+            charge_fuel(mut env, 2)?
+            mem_write_u64_le(mut vm.memory, base + off, val)?
+        } else if op == 0x3au8 {
+            // i32.store8
+            let _ = wr_read_u32_leb(mut r)?
+            let off = wr_read_u32_leb(mut r)?.to_u64()
+            let val = (pop_i32(mut stack)? & 0xffi32).to_u8()
+            let base = pop_i32(mut stack)?.to_u32().to_u64()
+            charge_fuel(mut env, 2)?
+            let addr = base + off
+            if addr >= vm.memory.len() { fail CircleWasmError { code: "wasm_oob", msg: "i32.store8 out of bounds" } }
+            vm.memory[addr] = val
+        } else if op == 0x3fu8 {
+            // memory.size
+            let _ = wr_read_u8(mut r)?
+            stack.push(.I32((vm.memory.len() / CIRCLE_WASM_PAGE_SIZE).to_i32()))
+        } else if op == 0x40u8 {
+            // memory.grow
+            let _ = wr_read_u8(mut r)?
+            let delta = pop_i32(mut stack)?.to_u32()
+            let cur_pages = (vm.memory.len() / CIRCLE_WASM_PAGE_SIZE).to_u32()
+            let new_pages = cur_pages + delta
+            if new_pages > vm.mem_max_pages || new_pages < cur_pages {
+                stack.push(.I32(-1i32))
+            } else {
+                charge_fuel(mut env, 1000 * delta.to_u64())?
+                let add_bytes = delta.to_u64() * CIRCLE_WASM_PAGE_SIZE
+                for _ in 0..add_bytes {
+                    vm.memory.push(0u8)
+                }
+                stack.push(.I32(cur_pages.to_i32()))
+            }
+        } else if op == 0x41u8 {
+            // i32.const
+            stack.push(.I32(wr_read_i32_leb(mut r)?))
+        } else if op == 0x42u8 {
+            // i64.const
+            stack.push(.I64(wr_read_i64_leb(mut r)?))
+        } else if op == 0x45u8 {
+            let a = pop_i32(mut stack)?
+            stack.push(.I32(if a == 0i32 { 1i32 } else { 0i32 }))
+        } else if op >= 0x46u8 && op <= 0x4fu8 {
+            let b = pop_i32(mut stack)?
+            let a = pop_i32(mut stack)?
+            let res = if op == 0x46u8 { a == b }
+                else if op == 0x47u8 { a != b }
+                else if op == 0x48u8 { a < b }
+                else if op == 0x49u8 { a.to_u32() < b.to_u32() }
+                else if op == 0x4au8 { a > b }
+                else if op == 0x4bu8 { a.to_u32() > b.to_u32() }
+                else if op == 0x4cu8 { a <= b }
+                else if op == 0x4du8 { a.to_u32() <= b.to_u32() }
+                else if op == 0x4eu8 { a >= b }
+                else { a.to_u32() >= b.to_u32() }
+            stack.push(.I32(if res { 1i32 } else { 0i32 }))
+        } else if op == 0x50u8 {
+            let a = pop_i64(mut stack)?
+            stack.push(.I32(if a == 0i64 { 1i32 } else { 0i32 }))
+        } else if op >= 0x51u8 && op <= 0x5au8 {
+            let b = pop_i64(mut stack)?
+            let a = pop_i64(mut stack)?
+            let res = if op == 0x51u8 { a == b }
+                else if op == 0x52u8 { a != b }
+                else if op == 0x53u8 { a < b }
+                else if op == 0x54u8 { a.to_u64() < b.to_u64() }
+                else if op == 0x55u8 { a > b }
+                else if op == 0x56u8 { a.to_u64() > b.to_u64() }
+                else if op == 0x57u8 { a <= b }
+                else if op == 0x58u8 { a.to_u64() <= b.to_u64() }
+                else if op == 0x59u8 { a >= b }
+                else { a.to_u64() >= b.to_u64() }
+            stack.push(.I32(if res { 1i32 } else { 0i32 }))
+        } else if op >= 0x6au8 && op <= 0x76u8 {
+            let b = pop_i32(mut stack)?
+            let a = pop_i32(mut stack)?
+            let r32 = if op == 0x6au8 { wrap_add_i32(a, b) }
+                else if op == 0x6bu8 { wrap_sub_i32(a, b) }
+                else if op == 0x6cu8 { wrap_mul_i32(a, b) }
+                else if op == 0x6du8 {
+                    if b == 0i32 { fail CircleWasmError { code: "wasm_trap", msg: "i32.div_s by zero" } }
+                    if a == -2147483648i32 && b == -1i32 { fail CircleWasmError { code: "wasm_trap", msg: "i32.div_s overflow" } }
+                    a / b
+                } else if op == 0x6eu8 {
+                    if b == 0i32 { fail CircleWasmError { code: "wasm_trap", msg: "i32.div_u by zero" } }
+                    (a.to_u32() / b.to_u32()).to_i32()
+                } else if op == 0x6fu8 {
+                    if b == 0i32 { fail CircleWasmError { code: "wasm_trap", msg: "i32.rem_s by zero" } }
+                    if a == -2147483648i32 && b == -1i32 { 0i32 } else { a % b }
+                } else if op == 0x70u8 {
+                    if b == 0i32 { fail CircleWasmError { code: "wasm_trap", msg: "i32.rem_u by zero" } }
+                    (a.to_u32() % b.to_u32()).to_i32()
+                } else if op == 0x71u8 { a & b }
+                else if op == 0x72u8 { a | b }
+                else if op == 0x73u8 { a ^ b }
+                else if op == 0x74u8 { (a.to_u32() << (b.to_u32() & 31u32)).to_i32() }
+                else if op == 0x75u8 { a >> (b.to_u32() & 31u32).to_i32() }
+                else { (a.to_u32() >> (b.to_u32() & 31u32)).to_i32() }
+            stack.push(.I32(r32))
+        } else if op >= 0x7cu8 && op <= 0x88u8 {
+            let b = pop_i64(mut stack)?
+            let a = pop_i64(mut stack)?
+            let r64 = if op == 0x7cu8 { wrap_add_i64(a, b) }
+                else if op == 0x7du8 { wrap_sub_i64(a, b) }
+                else if op == 0x7eu8 { wrap_mul_i64(a, b) }
+                else if op == 0x7fu8 {
+                    if b == 0i64 { fail CircleWasmError { code: "wasm_trap", msg: "i64.div_s by zero" } }
+                    if a == -9223372036854775807i64 - 1i64 && b == -1i64 { fail CircleWasmError { code: "wasm_trap", msg: "i64.div_s overflow" } }
+                    a / b
+                } else if op == 0x80u8 {
+                    if b == 0i64 { fail CircleWasmError { code: "wasm_trap", msg: "i64.div_u by zero" } }
+                    (a.to_u64() / b.to_u64()).to_i64()
+                } else if op == 0x81u8 {
+                    if b == 0i64 { fail CircleWasmError { code: "wasm_trap", msg: "i64.rem_s by zero" } }
+                    if a == -9223372036854775807i64 - 1i64 && b == -1i64 { 0i64 } else { a % b }
+                } else if op == 0x82u8 {
+                    if b == 0i64 { fail CircleWasmError { code: "wasm_trap", msg: "i64.rem_u by zero" } }
+                    (a.to_u64() % b.to_u64()).to_i64()
+                } else if op == 0x83u8 { a & b }
+                else if op == 0x84u8 { a | b }
+                else if op == 0x85u8 { a ^ b }
+                else if op == 0x86u8 { (a.to_u64() << (b.to_u64() & 63u64)).to_i64() }
+                else if op == 0x87u8 { a >> (b.to_u64() & 63u64).to_i64() }
+                else { (a.to_u64() >> (b.to_u64() & 63u64)).to_i64() }
+            stack.push(.I64(r64))
+        } else if op == 0xa7u8 {
+            // i32.wrap_i64
+            let a = pop_i64(mut stack)?
+            stack.push(.I32((a.to_u64() & 0xffffffffu64).to_u32().to_i32()))
+        } else if op == 0xacu8 {
+            // i64.extend_i32_s
+            let a = pop_i32(mut stack)?
+            stack.push(.I64(a.to_i64()))
+        } else if op == 0xadu8 {
+            // i64.extend_i32_u
+            let a = pop_i32(mut stack)?
+            stack.push(.I64(a.to_u32().to_u64().to_i64()))
+        } else {
+            fail CircleWasmError { code: "wasm_opcode", msg: "unsupported wasm opcode: $op" }
+        }
+    }
+
+    let nres = ftype.results.len()
+    let rev_out: Vec<CircleWasmVal> = Vec.with_capacity(nres)
+    for _ in 0..nres {
+        rev_out.push(pop_val(mut stack)?)
+    }
+    let out: Vec<CircleWasmVal> = Vec.with_capacity(nres)
+    let j = nres
+    while j > 0 {
+        j -= 1
+        out.push(rev_out[j])
+    }
+    out
+}
+
+pub fn circle_wasm_execute(
+    module: CircleWasmModule,
+    export_name: str,
+    args: Vec<CircleWasmVal>,
+    mut env: CircleWasmHostEnv,
+) -> CircleWasmExecResult fails { CircleWasmError } {
+    let target_idx: Option<u32> = .None
+    for i in 0..module.exports.len() {
+        if module.exports[i].kind == .Func && module.exports[i].name == export_name {
+            target_idx = .Some(module.exports[i].index)
+            break
+        }
+    }
+    let .Some(func_idx) = target_idx else {
+        fail CircleWasmError { code: "wasm_export_not_found", msg: "exported function not found: $export_name" }
+    }
+
+    let init_bytes = if module.has_memory { module.mem_min_pages.to_u64() * CIRCLE_WASM_PAGE_SIZE } else { 0 }
+    let memory: Vec<u8> = Vec.with_capacity(init_bytes)
+    for _ in 0..init_bytes {
+        memory.push(0u8)
+    }
+    for i in 0..module.data_segments.len() {
+        let seg = module.data_segments[i]
+        let off = seg.offset.to_u64()
+        if off + seg.bytes.len() > memory.len() {
+            fail CircleWasmError { code: "wasm_data", msg: "data segment exceeds initial memory" }
+        }
+        for j in 0..seg.bytes.len() {
+            memory[off + j] = seg.bytes[j]
+        }
+    }
+
+    let globals: Vec<i64> = Vec.with_capacity(module.globals.len())
+    for i in 0..module.globals.len() {
+        globals.push(module.globals[i].init_val)
+    }
+    let max_pages = match module.mem_max_pages {
+        .Some(m) => m
+        .None => CIRCLE_WASM_MAX_PAGES
+    }
+    let vm = WasmVmState { memory: move memory, mem_max_pages: max_pages, globals: move globals }
+    let results = eval_func(module, func_idx, args, mut vm, mut env, 0)?
+    let transcript_hash = circle_wasm_hfhe_transcript_hash(env.hfhe_transcript)
+    let events_copy: Vec<str> = Vec.with_capacity(env.events.len())
+    for i in 0..env.events.len() {
+        events_copy.push(env.events[i].clone())
+    }
+    CircleWasmExecResult {
+        results: move results
+        fuel_used: env.fuel_used
+        events: move events_copy
+        transcript_hash
+    }
+}

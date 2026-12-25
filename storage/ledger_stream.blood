@@ -1,0 +1,429 @@
+// Zero-disk streaming ledger.dat (Full64) cross-chunk parser, O(depth) Irmin Merkle reducer,
+// and streaming HTTPS chunk client for Octra mainnet state-sync.
+
+pub const LEDGER_STREAM_CHUNK_LIMIT: u64 = 33554432 // 32 MiB capture limit per HTTP chunk
+
+pub struct LedgerStreamError {
+    pub msg: str
+}
+
+// --- 1. Cross-chunk streaming Full64 record parser ---
+
+pub struct LedgerStreamParser {
+    pub buf: Vec<u8>
+    pub header_parsed: bool
+    pub encoding: LedgerDatEncoding
+    pub reached_eof: bool
+    pub records_emitted: u64
+    pub bytes_consumed: u64
+}
+
+pub fn ledger_stream_parser_new() -> LedgerStreamParser {
+    LedgerStreamParser {
+        buf: []
+        header_parsed: false
+        encoding: .Full64
+        reached_eof: false
+        records_emitted: 0
+        bytes_consumed: 0
+    }
+}
+
+priv fn ls_read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+priv fn ls_read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+        | (data[off + 4].to_u64() << 32)
+        | (data[off + 5].to_u64() << 40)
+        | (data[off + 6].to_u64() << 48)
+        | (data[off + 7].to_u64() << 56)
+}
+
+// Returns .None if incomplete (need more bytes), .Some((maybe_rec, next_offset)) if complete.
+priv fn try_decode_record(
+    data: [u8],
+    offset: u64,
+    enc: LedgerDatEncoding,
+) -> Option<(Option<LedgerDatRecord>, u64)> fails { LedgerStreamError } {
+    let total = data.len()
+    if offset + 4 > total {
+        return .None
+    }
+    let count = ls_read_u32_le(data, offset).to_u64()
+    if count == 0 {
+        return .Some((.None, offset + 4))
+    }
+    if count > LEDGER_DAT_MAX_PATH_PARTS {
+        fail LedgerStreamError { msg: "stream path width exceeds limit: $count" }
+    }
+    let pos = offset + 4
+    if pos >= total {
+        return .None
+    }
+    let kind = data[pos]
+    pos += 1
+    let max_kind = if enc == .Refs { 5u8 } else { 2u8 }
+    if kind < 1u8 || kind > max_kind {
+        fail LedgerStreamError { msg: "stream invalid record kind: $kind" }
+    }
+    let path: Vec<str> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let plen = if enc == .Prior {
+            if pos + 4 > total { return .None }
+            let v = ls_read_u32_le(data, pos).to_u64()
+            pos += 4
+            v
+        } else {
+            if pos + 8 > total { return .None }
+            let v = ls_read_u64_le(data, pos)
+            pos += 8
+            v
+        }
+        if pos + plen > total {
+            return .None
+        }
+        let part = std.text.from_utf8_slice(data[pos..pos + plen]) catch {
+            std.Malformed { .. } => fail LedgerStreamError { msg: "stream path part invalid utf-8" }
+        }
+        path.push(part)
+        pos += plen
+    }
+    if kind == 1u8 {
+        return .Some((.Some(LedgerDatRecord.Node(move path)), pos))
+    }
+    if kind == 2u8 {
+        let vlen = if enc == .Prior || enc == .Path64 {
+            if pos + 4 > total { return .None }
+            let v = ls_read_u32_le(data, pos).to_u64()
+            pos += 4
+            v
+        } else {
+            if pos + 8 > total { return .None }
+            let v = ls_read_u64_le(data, pos)
+            pos += 8
+            v
+        }
+        if pos + vlen > total {
+            return .None
+        }
+        let val: Vec<u8> = Vec.with_capacity(vlen)
+        for i in 0..vlen {
+            val.push(data[pos + i])
+        }
+        pos += vlen
+        return .Some((.Some(LedgerDatRecord.Value { path: move path, value: move val }), pos))
+    }
+    if kind == 3u8 || kind == 4u8 {
+        if pos + 16 > total { return .None }
+        let id = ls_read_u64_le(data, pos)
+        let hlen = ls_read_u64_le(data, pos + 8)
+        pos += 16
+        if pos + hlen > total { return .None }
+        let hash = std.text.from_utf8_slice(data[pos..pos + hlen]) catch {
+            std.Malformed { .. } => fail LedgerStreamError { msg: "stream ref hash invalid utf-8" }
+        }
+        pos += hlen
+        return .Some((.Some(LedgerDatRecord.Ref { path: move path, ref_kind: kind - 2u8, id, hash }), pos))
+    }
+    if pos + 8 > total { return .None }
+    let hlen = ls_read_u64_le(data, pos)
+    pos += 8
+    if pos + hlen > total { return .None }
+    let hash = std.text.from_utf8_slice(data[pos..pos + hlen]) catch {
+        std.Malformed { .. } => fail LedgerStreamError { msg: "stream finish hash invalid utf-8" }
+    }
+    pos += hlen
+    .Some((.Some(LedgerDatRecord.Finish { path: move path, hash }), pos))
+}
+
+pub fn ledger_stream_parser_push(
+    mut p: LedgerStreamParser,
+    chunk: [u8],
+) -> Vec<LedgerDatRecord> fails { LedgerStreamError } {
+    for i in 0..chunk.len() {
+        p.buf.push(chunk[i])
+    }
+    let out: Vec<LedgerDatRecord> = []
+    if p.reached_eof {
+        return out
+    }
+    let pos: u64 = 0
+    if !p.header_parsed {
+        // Wait until '\n' arrives (or >= 32 bytes without '\n' -> error)
+        let limit = if p.buf.len() < 32 { p.buf.len() } else { 32 }
+        let has_nl = for i in 0..limit {
+            if p.buf[i] == 10u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_nl {
+            if p.buf.len() >= 32 {
+                fail LedgerStreamError { msg: "stream ledger.dat header missing newline" }
+            }
+            return out
+        }
+        let (enc, hdr_end) = ledger_dat_parse_header(p.buf.view_of()) catch {
+            LedgerDatError { msg, .. } => fail LedgerStreamError { msg }
+        }
+        p.encoding = enc
+        p.header_parsed = true
+        pos = hdr_end
+        p.bytes_consumed += hdr_end
+    }
+    while pos < p.buf.len() {
+        let step = try_decode_record(p.buf.view_of(), pos, p.encoding)?
+        match step {
+            .None => break
+            .Some((maybe_rec, next_pos)) => {
+                p.bytes_consumed += next_pos - pos
+                pos = next_pos
+                match maybe_rec {
+                    .None => {
+                        p.reached_eof = true
+                        break
+                    }
+                    .Some(rec) => {
+                        p.records_emitted += 1
+                        out.push(move rec)
+                    }
+                }
+            }
+        }
+    }
+    // Retain only unconsumed tail bytes so memory stays bounded!
+    if pos > 0 {
+        p.buf = p.buf.slice(pos, p.buf.len())
+    }
+    out
+}
+
+// --- 2. Streaming O(depth) Irmin directory stack reducer ---
+
+pub struct LedgerStreamDirFrame {
+    pub path: Vec<str>
+    pub children: Vec<IrminHashEntry>
+}
+
+pub struct LedgerStreamReducer {
+    pub stack: Vec<LedgerStreamDirFrame>
+    pub nodes_count: u64
+    pub values_count: u64
+    pub accounts_count: u64
+    pub max_stack_depth: u64
+}
+
+pub fn ledger_stream_reducer_new() -> LedgerStreamReducer {
+    let root = LedgerStreamDirFrame { path: [], children: [] }
+    LedgerStreamReducer {
+        stack: [move root]
+        nodes_count: 0
+        values_count: 0
+        accounts_count: 0
+        max_stack_depth: 1
+    }
+}
+
+priv fn common_prefix_len(a: Vec<str>, b: Vec<str>) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n && a[i] == b[i] {
+        i += 1
+    }
+    i
+}
+
+priv fn collapse_to_depth(mut r: LedgerStreamReducer, target_depth: u64) {
+    // stack[0] is root (depth 0); stack.len() - 1 is current depth
+    while r.stack.len() > target_depth + 1 {
+        let popped = r.stack.pop() catch { NotFound { .. } => break }
+        let dir_hash = irmin_hash_node(popped.children)
+        let step_name = popped.path[popped.path.len() - 1].clone()
+        let parent_idx = r.stack.len() - 1
+        r.stack[parent_idx].children.push(IrminHashEntry {
+            step: step_name
+            kind: .Node
+            hash: dir_hash
+        })
+    }
+}
+
+priv fn ensure_dir_open(mut r: LedgerStreamReducer, dir_path: Vec<str>) {
+    let top_path = r.stack[r.stack.len() - 1].path.clone()
+    let cpl = common_prefix_len(top_path, dir_path)
+    collapse_to_depth(mut r, cpl)
+    // Open any intermediate directories from cpl..dir_path.len()
+    for i in cpl..dir_path.len() {
+        let sub_path: Vec<str> = Vec.with_capacity(i + 1)
+        for k in 0..i + 1 {
+            sub_path.push(dir_path[k].clone())
+        }
+        r.stack.push(LedgerStreamDirFrame { path: move sub_path, children: [] })
+        if r.stack.len() > r.max_stack_depth {
+            r.max_stack_depth = r.stack.len()
+        }
+    }
+}
+
+pub fn ledger_stream_reducer_feed(
+    mut r: LedgerStreamReducer,
+    rec: LedgerDatRecord,
+) fails { LedgerStreamError } {
+    match rec {
+        .Node(path) => {
+            if path.len() == 0 {
+                fail LedgerStreamError { msg: "reducer node has empty path" }
+            }
+            ensure_dir_open(mut r, path)
+            r.nodes_count += 1
+        }
+        .Value { path, value } => {
+            if path.len() == 0 {
+                fail LedgerStreamError { msg: "reducer value has empty path" }
+            }
+            let parent_path: Vec<str> = Vec.with_capacity(path.len() - 1)
+            for i in 0..path.len() - 1 {
+                parent_path.push(path[i].clone())
+            }
+            ensure_dir_open(mut r, parent_path)
+            let leaf_hash = irmin_hash_contents(value.view_of())
+            let step_name = path[path.len() - 1].clone()
+            let top_idx = r.stack.len() - 1
+            r.stack[top_idx].children.push(IrminHashEntry {
+                step: step_name
+                kind: .Contents
+                hash: leaf_hash
+            })
+            r.values_count += 1
+            if path.len() == 3 && path[0] == "accounts" && path[2] == "data" {
+                r.accounts_count += 1
+            }
+        }
+        .Ref { .. } => ()
+        .Finish { .. } => ()
+    }
+}
+
+pub fn ledger_stream_reducer_finish(mut r: LedgerStreamReducer) -> [u8; 64] {
+    collapse_to_depth(mut r, 0)
+    if r.stack.len() == 0 {
+        return irmin_hash_node([])
+    }
+    let root = r.stack.pop() catch { NotFound { .. } => return irmin_hash_node([]) }
+    irmin_hash_node(root.children)
+}
+
+// --- 3. Zero-disk streaming HTTPS snapshot client ---
+
+pub struct LedgerStreamReport {
+    pub snapshot_id: str
+    pub epoch_id: u64
+    pub expected_ledger_root: str
+    pub computed_root_hex: str
+    pub chunks_fetched: u64
+    pub total_chunks: u64
+    pub bytes_streamed: u64
+    pub nodes_count: u64
+    pub values_count: u64
+    pub accounts_count: u64
+    pub max_stack_depth: u64
+    pub reached_eof: bool
+}
+
+priv fn http_get_bytes(url: str, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError, LedgerStreamError } {
+    let cmd = std.sys.Command {
+        program: "curl"
+        args: ["-fsSL", "--max-time", "60", url.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 65000000000
+    }
+    let res = std.sys.run_bytes(cmd, limit)?
+    if res.truncated {
+        fail LedgerStreamError { msg: "http response exceeded capture limit: $url" }
+    }
+    if res.timed_out {
+        fail LedgerStreamError { msg: "http request timed out: $url" }
+    }
+    res.stdout
+}
+
+pub fn ledger_stream_fetch_chunk(
+    base_url: str,
+    snapshot_id: str,
+    path: str,
+    index: u64,
+    expected_sha256: str,
+) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError, LedgerStreamError } {
+    let url = "$base_url/state-sync/chunk?snapshot=$snapshot_id&path=$path&index=$index&sha256=$expected_sha256"
+    let bytes = http_get_bytes(url, LEDGER_STREAM_CHUNK_LIMIT)?
+    let got_sha = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if got_sha != expected_sha256 {
+        fail LedgerStreamError { msg: "chunk $index sha256 mismatch: got=$got_sha expected=$expected_sha256" }
+    }
+    bytes
+}
+
+pub fn ledger_stream_fetch_and_hash(
+    base_url: str,
+    snapshot_id: str,
+    epoch_id: u64,
+    expected_ledger_root: str,
+    chunk_sha256s: Vec<str>,
+    max_chunks: u64,
+    save_path_opt: Option<str>,
+) -> LedgerStreamReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, LedgerStreamError } {
+    let total_chunks = chunk_sha256s.len()
+    let limit = if max_chunks == 0 || max_chunks > total_chunks { total_chunks } else { max_chunks }
+    let parser = ledger_stream_parser_new()
+    let reducer = ledger_stream_reducer_new()
+    let bytes_streamed: u64 = 0
+    let saved_buf = std.bytes.Bytes.new()
+
+    for idx in 0..limit {
+        let sha = chunk_sha256s[idx]
+        let chunk = ledger_stream_fetch_chunk(base_url, snapshot_id, "ledger.dat", idx, sha)?
+        bytes_streamed += chunk.len()
+        if save_path_opt.is_some() {
+            saved_buf.push_bytes(chunk.view_of())
+        }
+        let recs = ledger_stream_parser_push(mut parser, chunk.view_of())?
+        for k in 0..recs.len() {
+            ledger_stream_reducer_feed(mut reducer, recs[k])?
+        }
+        // `chunk` is dropped here at end of loop iteration — zero disk writes by default!
+    }
+
+    match save_path_opt {
+        .Some(save_path) => {
+            std.sys.Fs.write(save_path, std.bytes.Bytes.into_vec(move saved_buf))?
+        }
+        .None => ()
+    }
+
+    let final_root = ledger_stream_reducer_finish(mut reducer)
+    LedgerStreamReport {
+        snapshot_id: snapshot_id.clone()
+        epoch_id
+        expected_ledger_root: expected_ledger_root.clone()
+        computed_root_hex: irmin_hash_to_hex(final_root)
+        chunks_fetched: limit
+        total_chunks
+        bytes_streamed
+        nodes_count: reducer.nodes_count
+        values_count: reducer.values_count
+        accounts_count: reducer.accounts_count
+        max_stack_depth: reducer.max_stack_depth
+        reached_eof: parser.reached_eof
+    }
+}

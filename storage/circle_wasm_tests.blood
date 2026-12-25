@@ -1,0 +1,211 @@
+// Tests for deterministic WebAssembly v1 parser, metered interpreter, OCWR1/OCWS1 codec, and HFHE transcript.
+
+priv fn wasm_push_u32_leb(mut out: std.bytes.Bytes, value: u32) {
+    let v = value
+    loop () {
+        let byte = (v & 0x7fu32).to_u8()
+        v = v >> 7
+        if v == 0u32 {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 0x80u8)
+        continue()
+    }
+}
+
+priv fn wasm_push_section(mut out: std.bytes.Bytes, sec_id: u8, body: [u8]) {
+    out.push_byte(sec_id)
+    wasm_push_u32_leb(mut out, body.len().to_u32())
+    out.push_bytes(body)
+}
+
+// Hand-assembles a valid WASM v1 module exporting:
+//   sum_to(n: i32) -> i32   (loop computing 1 + 2 + ... + n)
+//   div_i32(a: i32, b: i32) -> i32  (a / b, traps on b == 0)
+priv fn build_loop_and_div_wasm() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // \0asm\x01\0\0\0
+    out.push_bytes([0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])
+
+    // Type section:
+    // type 0: (i32) -> (i32)
+    // type 1: (i32, i32) -> (i32)
+    let tsec = std.bytes.Bytes.new()
+    tsec.push_bytes([
+        2u8,
+        0x60u8, 1u8, 0x7fu8, 1u8, 0x7fu8,
+        0x60u8, 2u8, 0x7fu8, 0x7fu8, 1u8, 0x7fu8,
+    ])
+    wasm_push_section(mut out, 1u8, tsec.view_of())
+
+    // Function section: func 0 -> type 0, func 1 -> type 1
+    wasm_push_section(mut out, 3u8, [2u8, 0u8, 1u8])
+
+    // Export section: "sum_to" -> func 0, "div_i32" -> func 1
+    let esec = std.bytes.Bytes.new()
+    esec.push_byte(2u8)
+    esec.push_byte(6u8)
+    esec.push_str("sum_to")
+    esec.push_bytes([0x00u8, 0u8])
+    esec.push_byte(7u8)
+    esec.push_str("div_i32")
+    esec.push_bytes([0x00u8, 1u8])
+    wasm_push_section(mut out, 7u8, esec.view_of())
+
+    // Code section:
+    // func 0 (sum_to): param 0 = n, local 1 = acc (i32)
+    //   block (0x40)
+    //     loop (0x40)
+    //       local.get 0; i32.eqz; br_if 1
+    //       local.get 1; local.get 0; i32.add; local.set 1
+    //       local.get 0; i32.const 1; i32.sub; local.set 0
+    //       br 0
+    //     end
+    //   end
+    //   local.get 1
+    //   end
+    let f0: Vec<u8> = [
+        1u8, 1u8, 0x7fu8, // 1 local of i32
+        0x02u8, 0x40u8,
+        0x03u8, 0x40u8,
+        0x20u8, 0u8, 0x45u8, 0x0du8, 1u8,
+        0x20u8, 1u8, 0x20u8, 0u8, 0x6au8, 0x21u8, 1u8,
+        0x20u8, 0u8, 0x41u8, 1u8, 0x6bu8, 0x21u8, 0u8,
+        0x0cu8, 0u8,
+        0x0bu8,
+        0x0bu8,
+        0x20u8, 1u8,
+        0x0bu8,
+    ]
+    // func 1 (div_i32): local.get 0; local.get 1; i32.div_s; end
+    let f1: Vec<u8> = [
+        0u8, // 0 locals
+        0x20u8, 0u8, 0x20u8, 1u8, 0x6du8, 0x0bu8,
+    ]
+    let csec = std.bytes.Bytes.new()
+    csec.push_byte(2u8)
+    wasm_push_u32_leb(mut csec, f0.len().to_u32())
+    csec.push_bytes(f0.view_of())
+    wasm_push_u32_leb(mut csec, f1.len().to_u32())
+    csec.push_bytes(f1.view_of())
+    wasm_push_section(mut out, 10u8, csec.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_test_env(fuel_limit: u64) -> CircleWasmHostEnv {
+    CircleWasmHostEnv {
+        circle_id: "octCircleTest"
+        caller: "octCaller"
+        origin: "octOrigin"
+        epoch: 100
+        call_value: 0
+        balance: 5000
+        state: Map.new()
+        events: []
+        hfhe_transcript: []
+        fuel_limit
+        fuel_used: 0
+    }
+}
+
+test "wasm v1 binary parse, loop execution, div-by-zero trap, and out-of-fuel metering" {
+    let raw = build_loop_and_div_wasm()
+    let module = circle_wasm_parse_module(raw.view_of())?
+    assert module.types.len() == 2
+    assert module.exports.len() == 2
+
+    // sum_to(10) == 55
+    let env1 = make_test_env(10000)
+    let r1 = circle_wasm_execute(module, "sum_to", [.I32(10i32)], mut env1)?
+    assert r1.results.len() == 1 && r1.results[0] == .I32(55i32)
+    assert r1.fuel_used > 0
+
+    // Out-of-fuel trap on small budget
+    let env2 = make_test_env(15)
+    let oof_code = try {
+        let _ = circle_wasm_execute(module, "sum_to", [.I32(10i32)], mut env2)?
+        "ok"
+    } catch { CircleWasmError { code, .. } => code }
+    assert oof_code == "out_of_fuel"
+
+    // div_i32(42, 6) == 7
+    let env3 = make_test_env(1000)
+    let r3 = circle_wasm_execute(module, "div_i32", [.I32(42i32), .I32(6i32)], mut env3)?
+    assert r3.results[0] == .I32(7i32)
+
+    // div_i32(42, 0) traps
+    let env4 = make_test_env(1000)
+    let div0_code = try {
+        let _ = circle_wasm_execute(module, "div_i32", [.I32(42i32), .I32(0i32)], mut env4)?
+        "ok"
+    } catch { CircleWasmError { code, .. } => code }
+    assert div0_code == "wasm_trap"
+
+    // Bad magic rejected
+    let bad_magic = try {
+        let _ = circle_wasm_parse_module([0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])?
+        "ok"
+    } catch { CircleWasmError { code, .. } => code }
+    assert bad_magic == "wasm_magic"
+}
+
+test "ocwr1/ocws1 codec roundtrip and hfhe transcript commitment validation" {
+    let req = circle_wasm_encode_request("octra_update", [.Null, .Bool(true), .Int("42"), .Str("hi")])
+    assert req.len() > 10
+    assert req[0] == 'O' && req[1] == 'C' && req[2] == 'W' && req[3] == 'R' && req[4] == '1'
+
+    let resp_bytes = circle_wasm_encode_response(.Str("counter=42"))
+    let decoded = circle_wasm_decode_response(resp_bytes.view_of())?
+    assert decoded == .Str("counter=42")
+
+    let resp_int = circle_wasm_encode_response(.Int("123456"))
+    assert circle_wasm_decode_response(resp_int.view_of())? == .Int("123456")
+
+    let resp_bool = circle_wasm_encode_response(.Bool(true))
+    assert circle_wasm_decode_response(resp_bool.view_of())? == .Bool(true)
+
+    let bad_resp = try {
+        let _ = circle_wasm_decode_response([0u8, 1u8, 2u8])?
+        "ok"
+    } catch { CircleWasmError { code, .. } => code }
+    assert bad_resp == "codec_short"
+
+    // HFHE transcript validation & deterministic commitment hash
+    let h1 = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("req1").view_of()))
+    let h2 = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("resp1").view_of()))
+    let entries: Vec<CircleWasmHfheEntry> = [
+        CircleWasmHfheEntry {
+            method_name: "fhe_verify_zero"
+            request_hash: h1.clone()
+            response_hash: h2.clone()
+            result: .Some(true)
+        },
+        CircleWasmHfheEntry {
+            method_name: "fhe_add"
+            request_hash: h1.clone()
+            response_hash: h2.clone()
+            result: .None
+        },
+    ]
+    circle_wasm_validate_hfhe_transcript(entries)?
+    let th1 = circle_wasm_hfhe_transcript_hash(entries)
+    let th2 = circle_wasm_hfhe_transcript_hash(entries)
+    assert th1.len() == 64 && th1 == th2
+
+    // Verifier method without result is rejected
+    let invalid_entries: Vec<CircleWasmHfheEntry> = [
+        CircleWasmHfheEntry {
+            method_name: "fhe_verify_zero"
+            request_hash: h1
+            response_hash: h2
+            result: .None
+        },
+    ]
+    let inv_code = try {
+        circle_wasm_validate_hfhe_transcript(invalid_entries)?
+        "ok"
+    } catch { CircleWasmError { code, .. } => code }
+    assert inv_code == "circle_hfhe_transcript_invalid"
+}

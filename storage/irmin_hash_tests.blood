@@ -1,0 +1,92 @@
+// Tests for Irmin 3.11.0 / Irmin_pack_unix.KV BLAKE2b-512 hashing verified bit-for-bit against OCaml Irmin.
+
+priv fn pad4(i: u64) -> str {
+    if i < 10 { "000$i" }
+    else if i < 100 { "00$i" }
+    else if i < 1000 { "0$i" }
+    else { "$i" }
+}
+
+priv fn build_accounts_root(n: u64, prefix: str) -> str {
+    let acc_entries: Vec<IrminHashEntry> = Vec.with_capacity(n)
+    for i in 0..n {
+        let addr = "${prefix}_${pad4(i)}"
+        let val = "{\"balance\":\"$i\"}"
+        let data_h = irmin_hash_contents(std.bytes.of_str(val).view_of())
+        let addr_h = irmin_hash_node([
+            IrminHashEntry { step: "data", kind: .Contents, hash: data_h },
+        ])
+        acc_entries.push(IrminHashEntry { step: addr, kind: .Node, hash: addr_h })
+    }
+    let accounts_h = irmin_hash_node(acc_entries)
+    let root_h = irmin_hash_node([
+        IrminHashEntry { step: "accounts", kind: .Node, hash: accounts_h },
+    ])
+    irmin_hash_to_hex(root_h)
+}
+
+test "irmin_hash_contents matches OCaml Irmin_pack_unix 3.11.0 bit-for-bit" {
+    let payload = std.bytes.of_str("octra-mainnet")
+    let h = irmin_hash_contents(payload.view_of())
+    assert irmin_hash_to_hex(h) == "fa7b0b3506fa43a6934f228a3baf6e9a6d9ca8e76af2a3962d0686474fae2794b61632de870d7c081999ee0a24935eaddce6dadd0d2ef497827f6ac7ead59c00"
+}
+
+test "irmin_hash_node matches OCaml Irmin_pack_unix 3.11.0 golden vectors (Cases A, B, C, D)" {
+    // Case A: 3 accounts under accounts/<addr>/data (small stable node)
+    let got_a = build_accounts_root(3, "octA")
+    assert got_a == "74d0f7abec1351ef4857d1cec67e21215714ff29247d4224bb38805f986caac556e012654247e64aa46bb434ad11572bb7ba3233b9f91fd9363fb9af564d176a"
+
+    // Case B: exact boundary 256 entries under accounts/ (stable hash)
+    let got_b = build_accounts_root(256, "octB")
+    assert got_b == "cb8fa5df78792bb050dfebf277f5a0faf5c32969605a4c262c270b8069c02be3b6029acf62e8f9012099083266296bb06124a6b4583df08ebfcafe2f5d9425e4"
+
+    // Case C: exact boundary 257 entries under accounts/ (triggers Inode.Tree split)
+    let got_c = build_accounts_root(257, "octC")
+    assert got_c == "4b005c8479d78b1c09434250b1c7f95e92ba873cb77619132dd7a71903a0fa152b6f6d3cf5c8dbb478d5782523e6ef2644aef736a80b5e3997357b8b0f7c13a4"
+
+    // Case D: 1,100 entries under accounts/ (multi-level 32-way Hash_bits depth 0 -> 1 -> 2)
+    let got_d = build_accounts_root(1100, "octD")
+    assert got_d == "498ead1846485e5d3f4d1c9efda35e8299b331e45ede8db57be50f93c6c95a475f9935fe681fb93e3ac4f5177c3e1e7f0876b9e1f1315aa4737d11a48d1c2c54"
+}
+
+test "irmin_hash_node small and large directories are permutation invariant" {
+    let h1 = irmin_hash_contents(std.bytes.of_str("v1").view_of())
+    let h2 = irmin_hash_contents(std.bytes.of_str("v2").view_of())
+    let h3 = irmin_hash_contents(std.bytes.of_str("v3").view_of())
+
+    let fwd: Vec<IrminHashEntry> = [
+        IrminHashEntry { step: "a", kind: .Contents, hash: h1 },
+        IrminHashEntry { step: "b", kind: .Contents, hash: h2 },
+        IrminHashEntry { step: "c", kind: .Node, hash: h3 },
+    ]
+    let rev: Vec<IrminHashEntry> = [
+        IrminHashEntry { step: "c", kind: .Node, hash: h3 },
+        IrminHashEntry { step: "a", kind: .Contents, hash: h1 },
+        IrminHashEntry { step: "b", kind: .Contents, hash: h2 },
+    ]
+    assert irmin_hash_node(fwd) == irmin_hash_node(rev)
+}
+
+test "Case E: LedgerStreamReducer matches OCaml Irmin_pack_unix 3.11.0 on 500 live mainnet accounts" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("/tmp/mainnet_snap_probe/ledger.dat.chunk0")? {
+            let raw = std.sys.Fs.read("/tmp/mainnet_snap_probe/ledger.dat.chunk0")?
+            let parser = ledger_stream_parser_new()
+            let reducer = ledger_stream_reducer_new()
+            let slice_len = if raw.len() < 4194304 { raw.len() } else { 4194304 }
+            let recs = ledger_stream_parser_push(mut parser, raw.slice(0, slice_len).view_of())?
+            for i in 0..recs.len() {
+                if reducer.accounts_count >= 500 {
+                    break
+                }
+                match recs[i] {
+                    .Value { .. } => ledger_stream_reducer_feed(mut reducer, recs[i])?
+                    _ => ()
+                }
+            }
+            assert reducer.accounts_count == 500
+            let got_e = irmin_hash_to_hex(ledger_stream_reducer_finish(mut reducer))
+            assert got_e == "8fc11159c1f42d00ed18527719004d803debf7a7dac239e4c923265683a166de6a274993e7c41fe8561496c345b73494252b57fc6d4511334ca32d9bc370805f"
+        }
+    }
+}

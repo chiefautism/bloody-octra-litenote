@@ -1,0 +1,315 @@
+// End-to-end tests for circle_runtime WASM deployment, stateful host-ABI execution
+// (state_get, state_set, sha256, emit_event), HFHE policy checks, and atomic rollback on trap/OOF.
+
+priv fn rt_push_u32_leb(mut out: std.bytes.Bytes, value: u32) {
+    let v = value
+    loop () {
+        let byte = (v & 0x7fu32).to_u8()
+        v = v >> 7
+        if v == 0u32 {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 0x80u8)
+        continue()
+    }
+}
+
+priv fn rt_push_section(mut out: std.bytes.Bytes, sec_id: u8, body: [u8]) {
+    out.push_byte(sec_id)
+    rt_push_u32_leb(mut out, body.len().to_u32())
+    out.push_bytes(body)
+}
+
+priv fn rt_push_str(mut out: std.bytes.Bytes, s: str) {
+    rt_push_u32_leb(mut out, s.len().to_u32())
+    out.push_str(s)
+}
+
+// Hand-assembled valid WebAssembly v1 (\0asm\x01\0\0\0) stateful counter contract:
+// Imports:
+//   0: octra.state_get(i32, i32, i32, i32) -> i32   (type 0)
+//   1: octra.state_set(i32, i32, i32, i32) -> i32   (type 0)
+//   2: octra.sha256(i32, i32, i32) -> i32           (type 1)
+//   3: octra.emit_event(i32, i32) -> i32            (type 2)
+// Data segments:
+//   mem[0..5]   = "count"
+//   mem[16..20] = "tick"
+//   mem[48..54] = "digest"
+// Exports:
+//   func 4 "increment"(delta: i32) -> i32:
+//     reads "count" into mem[128..132] (default 0), adds delta, stores back via state_set,
+//     hashes mem[128..132] into mem[256..288] via sha256, stores "digest", emits "tick", returns new count.
+//   func 5 "write_then_trap"(val: i32) -> i32:
+//     stores val at mem[128], calls state_set("count", 128, 4), then executes `unreachable`.
+priv fn build_stateful_counter_wasm() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])
+
+    // Type section:
+    // 0: (i32,i32,i32,i32)->(i32)
+    // 1: (i32,i32,i32)->(i32)
+    // 2: (i32,i32)->(i32)
+    // 3: (i32)->(i32)
+    let tsec = std.bytes.Bytes.new()
+    tsec.push_bytes([
+        4u8,
+        0x60u8, 4u8, 0x7fu8, 0x7fu8, 0x7fu8, 0x7fu8, 1u8, 0x7fu8,
+        0x60u8, 3u8, 0x7fu8, 0x7fu8, 0x7fu8, 1u8, 0x7fu8,
+        0x60u8, 2u8, 0x7fu8, 0x7fu8, 1u8, 0x7fu8,
+        0x60u8, 1u8, 0x7fu8, 1u8, 0x7fu8,
+    ])
+    rt_push_section(mut out, 1u8, tsec.view_of())
+
+    // Import section: 4 host imports
+    let isec = std.bytes.Bytes.new()
+    isec.push_byte(4u8)
+    rt_push_str(mut isec, "octra")
+    rt_push_str(mut isec, "state_get")
+    isec.push_bytes([0x00u8, 0u8])
+    rt_push_str(mut isec, "octra")
+    rt_push_str(mut isec, "state_set")
+    isec.push_bytes([0x00u8, 0u8])
+    rt_push_str(mut isec, "octra")
+    rt_push_str(mut isec, "sha256")
+    isec.push_bytes([0x00u8, 1u8])
+    rt_push_str(mut isec, "octra")
+    rt_push_str(mut isec, "emit_event")
+    isec.push_bytes([0x00u8, 2u8])
+    rt_push_section(mut out, 2u8, isec.view_of())
+
+    // Function section: 2 defined functions (indices 4 and 5), both type 3
+    rt_push_section(mut out, 3u8, [2u8, 3u8, 3u8])
+
+    // Memory section: 1 page min, 4 pages max
+    rt_push_section(mut out, 5u8, [1u8, 0x01u8, 1u8, 4u8])
+
+    // Export section: "increment" -> 4, "write_then_trap" -> 5
+    let esec = std.bytes.Bytes.new()
+    esec.push_byte(2u8)
+    rt_push_str(mut esec, "increment")
+    esec.push_bytes([0x00u8, 4u8])
+    rt_push_str(mut esec, "write_then_trap")
+    esec.push_bytes([0x00u8, 5u8])
+    rt_push_section(mut out, 7u8, esec.view_of())
+
+    // Code section:
+    // func 4 (increment): param 0 = delta, local 1 = cur (i32)
+    let f4 = std.bytes.Bytes.new()
+    f4.push_bytes([1u8, 1u8, 0x7fu8]) // 1 local i32
+    // call state_get(0, 5, 128, 4)
+    f4.push_bytes([0x41u8, 0u8, 0x41u8, 5u8, 0x41u8, 0x80u8, 0x01u8, 0x41u8, 4u8, 0x10u8, 0u8])
+    // if (got == 4) { local 1 = i32.load(128) }
+    f4.push_bytes([0x41u8, 4u8, 0x46u8, 0x04u8, 0x40u8])
+    f4.push_bytes([0x41u8, 0x80u8, 0x01u8, 0x28u8, 2u8, 0u8, 0x21u8, 1u8])
+    f4.push_byte(0x0bu8)
+    // local 1 = local 1 + param 0
+    f4.push_bytes([0x20u8, 1u8, 0x20u8, 0u8, 0x6au8, 0x21u8, 1u8])
+    // i32.store(128, local 1)
+    f4.push_bytes([0x41u8, 0x80u8, 0x01u8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8])
+    // drop(state_set(0, 5, 128, 4))
+    f4.push_bytes([0x41u8, 0u8, 0x41u8, 5u8, 0x41u8, 0x80u8, 0x01u8, 0x41u8, 4u8, 0x10u8, 1u8, 0x1au8])
+    // drop(sha256(128, 4, 256))  [256 = 0x80 0x02]
+    f4.push_bytes([0x41u8, 0x80u8, 0x01u8, 0x41u8, 4u8, 0x41u8, 0x80u8, 0x02u8, 0x10u8, 2u8, 0x1au8])
+    // drop(state_set(48, 6, 256, 32))
+    f4.push_bytes([0x41u8, 48u8, 0x41u8, 6u8, 0x41u8, 0x80u8, 0x02u8, 0x41u8, 32u8, 0x10u8, 1u8, 0x1au8])
+    // drop(emit_event(16, 4))
+    f4.push_bytes([0x41u8, 16u8, 0x41u8, 4u8, 0x10u8, 3u8, 0x1au8])
+    // return local 1
+    f4.push_bytes([0x20u8, 1u8, 0x0bu8])
+
+    // func 5 (write_then_trap): param 0 = val
+    let f5 = std.bytes.Bytes.new()
+    f5.push_byte(0u8) // 0 locals
+    // i32.store(128, param 0)
+    f5.push_bytes([0x41u8, 0x80u8, 0x01u8, 0x20u8, 0u8, 0x36u8, 2u8, 0u8])
+    // drop(state_set(0, 5, 128, 4))
+    f5.push_bytes([0x41u8, 0u8, 0x41u8, 5u8, 0x41u8, 0x80u8, 0x01u8, 0x41u8, 4u8, 0x10u8, 1u8, 0x1au8])
+    // unreachable!
+    f5.push_bytes([0x00u8, 0x0bu8])
+
+    let csec = std.bytes.Bytes.new()
+    csec.push_byte(2u8)
+    let f4v = std.bytes.Bytes.into_vec(move f4)
+    let f5v = std.bytes.Bytes.into_vec(move f5)
+    rt_push_u32_leb(mut csec, f4v.len().to_u32())
+    csec.push_bytes(f4v.view_of())
+    rt_push_u32_leb(mut csec, f5v.len().to_u32())
+    csec.push_bytes(f5v.view_of())
+    rt_push_section(mut out, 10u8, csec.view_of())
+
+    // Data section: 3 active segments
+    let dsec = std.bytes.Bytes.new()
+    dsec.push_byte(3u8)
+    // seg 0: offset 0, "count"
+    dsec.push_bytes([0u8, 0x41u8, 0u8, 0x0bu8, 5u8])
+    dsec.push_str("count")
+    // seg 1: offset 16, "tick"
+    dsec.push_bytes([0u8, 0x41u8, 16u8, 0x0bu8, 4u8])
+    dsec.push_str("tick")
+    // seg 2: offset 48, "digest"
+    dsec.push_bytes([0u8, 0x41u8, 48u8, 0x0bu8, 6u8])
+    dsec.push_str("digest")
+    rt_push_section(mut out, 11u8, dsec.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "circle_runtime deploy, stateful wasm calls, sha256/event host abi, and atomic rollback on trap/oof" {
+    let rt = circle_runtime_new()
+    let wasm = build_stateful_counter_wasm()
+
+    let (circle_id, code_hash) = circle_runtime_deploy(mut rt, "octOwner1", 1, wasm.view_of())?
+    assert is_valid_address(circle_id)
+    assert code_hash.len() == 64
+
+    // Call 1: increment(10) -> 10
+    let out1 = circle_runtime_call(
+        mut rt,
+        CircleRuntimeCallRequest {
+            circle_id: circle_id.clone()
+            caller: "octUserA"
+            origin: "octUserA"
+            method: "increment"
+            args: [.I32(10i32)]
+            epoch: 2877000
+            call_value: 0
+            balance: 100000
+            fuel_limit: 10000
+        },
+    )
+    assert out1.ok
+    assert out1.results.len() == 1 && out1.results[0] == .I32(10i32)
+    assert out1.events.len() == 1 && out1.events[0] == "tick"
+    assert out1.transcript_hash.len() == 64
+    assert out1.fuel_used > 0
+
+    // Call 2: increment(32) -> 42 (persists across calls!)
+    let out2 = circle_runtime_call(
+        mut rt,
+        CircleRuntimeCallRequest {
+            circle_id: circle_id.clone()
+            caller: "octUserB"
+            origin: "octUserB"
+            method: "increment"
+            args: [.I32(32i32)]
+            epoch: 2877001
+            call_value: 0
+            balance: 100000
+            fuel_limit: 10000
+        },
+    )
+    assert out2.ok
+    assert out2.results.len() == 1 && out2.results[0] == .I32(42i32)
+    assert out2.events.len() == 1 && out2.events[0] == "tick"
+
+    // Verify scoped state_kv holds [42,0,0,0] and SHA256([42,0,0,0])
+    let .Some(count_bytes) = circle_runtime_get_state(rt, circle_id, "count") else {
+        assert false
+        return
+    }
+    assert count_bytes.len() == 4 && count_bytes[0] == 42u8 && count_bytes[1] == 0u8
+
+    let expected_digest = std.crypto.sha256([42u8, 0u8, 0u8, 0u8])
+    let .Some(stored_digest) = circle_runtime_get_state(rt, circle_id, "digest") else {
+        assert false
+        return
+    }
+    assert stored_digest.len() == 32
+    for i in 0..32u64 {
+        assert stored_digest[i] == expected_digest[i]
+    }
+
+    // Call 3: write_then_trap(999) writes state then traps -> MUST atomically roll back!
+    let trap_out = circle_runtime_call(
+        mut rt,
+        CircleRuntimeCallRequest {
+            circle_id: circle_id.clone()
+            caller: "octUserC"
+            origin: "octUserC"
+            method: "write_then_trap"
+            args: [.I32(999i32)]
+            epoch: 2877002
+            call_value: 0
+            balance: 100000
+            fuel_limit: 10000
+        },
+    )
+    assert !trap_out.ok
+    assert trap_out.error_code == "wasm_trap"
+    assert trap_out.fuel_used > 0
+    assert trap_out.events.len() == 0
+
+    // State MUST still be 42 (unchanged by trapped write!)
+    let .Some(after_trap) = circle_runtime_get_state(rt, circle_id, "count") else {
+        assert false
+        return
+    }
+    assert after_trap.len() == 4 && after_trap[0] == 42u8
+
+    // Call 4: increment(1) with tiny fuel budget -> out_of_fuel + atomic rollback!
+    let oof_out = circle_runtime_call(
+        mut rt,
+        CircleRuntimeCallRequest {
+            circle_id: circle_id.clone()
+            caller: "octUserD"
+            origin: "octUserD"
+            method: "increment"
+            args: [.I32(1i32)]
+            epoch: 2877003
+            call_value: 0
+            balance: 100000
+            fuel_limit: 80
+        },
+    )
+    assert !oof_out.ok
+    assert oof_out.error_code == "out_of_fuel"
+    let .Some(after_oof) = circle_runtime_get_state(rt, circle_id, "count") else {
+        assert false
+        return
+    }
+    assert after_oof.len() == 4 && after_oof[0] == 42u8
+}
+
+test "circle_runtime asset put, hfhe policy, and disallowed import rejection" {
+    let rt = circle_runtime_new()
+    let wasm = build_stateful_counter_wasm()
+    let (circle_id, _) = circle_runtime_deploy(mut rt, "octOwner1", 7, wasm.view_of())?
+
+    circle_runtime_asset_put(
+        mut rt,
+        CircleAssetPut {
+            circle_id: circle_id.clone()
+            caller: "octOwner1"
+            asset_key: "app.js"
+            asset_value: "console.log('ok')"
+        },
+    )?
+    assert rt.store.get_asset(circle_id, "app.js") == .Some("console.log('ok')")
+
+    // HFHE policy bounds check
+    let pol = circle_runtime_default_hfhe_policy()
+    circle_runtime_check_hfhe_policy(pol, 1024, 4096, 64)?
+    let bad_commit = try {
+        circle_runtime_check_hfhe_policy(pol, 1024, 4096, 65)?
+        "ok"
+    } catch { CircleRuntimeError { code, .. } => code }
+    assert bad_commit == "hfhe_commitment_size"
+
+    // Disallowed host import rejected at deploy time
+    let bad_wasm = std.bytes.Bytes.new()
+    bad_wasm.push_bytes([0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])
+    rt_push_section(mut bad_wasm, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    let isec = std.bytes.Bytes.new()
+    isec.push_byte(1u8)
+    rt_push_str(mut isec, "wasi_snapshot_preview1")
+    rt_push_str(mut isec, "fd_write")
+    isec.push_bytes([0x00u8, 0u8])
+    rt_push_section(mut bad_wasm, 2u8, isec.view_of())
+    let bad_vec = std.bytes.Bytes.into_vec(move bad_wasm)
+    let rej_code = try {
+        let _ = circle_runtime_deploy(mut rt, "octOwner1", 8, bad_vec.view_of())?
+        "ok"
+    } catch { CircleRuntimeError { code, .. } => code }
+    assert rej_code == "disallowed_host_import"
+}

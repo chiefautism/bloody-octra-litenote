@@ -1,0 +1,323 @@
+// Octra private_ledger FHE execution wired to the native C++17 PVAC FHE engine.
+// Mirrors lite_node_mainnet/lib/core/{private_ledger.ml,fhe_calc.ml,private_transition.ml,private_slots.ml}.
+
+pub struct PrivateLedgerError {
+    pub msg: str
+}
+
+pub struct PrivateLedgerAccount {
+    pub address: str
+    pub public_balance: u64
+    pub encrypted_balance: str
+    pub decrypt_allowance: u64
+    pub public_key: str
+    pub nonce: u64
+}
+
+pub struct PrivateLedgerStealthNote {
+    pub note_id: str
+    pub sender: str
+    pub recipient_tag: str
+    pub cipher: str
+    pub claimed: bool
+}
+
+pub struct PrivateLedgerSlot {
+    pub key: str
+    pub cipher: str
+    pub epoch_updated: u64
+}
+
+pub struct PrivateLedgerState {
+    pub accounts: Map<str, PrivateLedgerAccount>
+    pub stealth_notes: Map<str, PrivateLedgerStealthNote>
+    pub nullifiers: Set<str>
+    pub slots: Map<str, PrivateLedgerSlot>
+}
+
+pub fn PrivateLedgerState.new() -> PrivateLedgerState {
+    PrivateLedgerState {
+        accounts: Map.new()
+        stealth_notes: Map.new()
+        nullifiers: Set.new()
+        slots: Map.new()
+    }
+}
+
+pub fn PrivateLedgerState.get_account(st: PrivateLedgerState, addr: str) -> PrivateLedgerAccount {
+    match st.accounts.lookup(addr) {
+        .Some(acc) => acc
+        .None => PrivateLedgerAccount {
+            address: addr.clone()
+            public_balance: 0
+            encrypted_balance: "0"
+            decrypt_allowance: 0
+            public_key: ""
+            nonce: 0
+        }
+    }
+}
+
+pub fn PrivateLedgerState.credit_public(mut st: PrivateLedgerState, addr: str, amount: u64) {
+    let acc = st.get_account(addr)
+    acc.public_balance += amount
+    st.accounts.insert(addr.clone(), move acc)
+}
+
+priv fn private_ledger_verify_zero(
+    wallet_seed: [u8; 32],
+    tx_hash: str,
+    epoch_id: u64,
+    purpose: str,
+) needs { PvacNative } fails { PrivateLedgerError } {
+    let enc_seed = make_fhe_seed(tx_hash, epoch_id, purpose)
+    if PvacNative.verify_zero_roundtrip(wallet_seed, enc_seed) != 1i32 {
+        fail PrivateLedgerError { msg: "PVAC zero-knowledge proof verification failed" }
+    }
+}
+
+pub fn private_ledger_encrypt(
+    mut st: PrivateLedgerState,
+    addr: str,
+    wallet_seed: [u8; 32],
+    amount: u64,
+    tx_hash: str,
+    epoch_id: u64,
+) -> str needs { PvacNative } fails { PrivateLedgerError } {
+    if amount == 0 {
+        fail PrivateLedgerError { msg: "encrypt amount must be positive" }
+    }
+    let acc = st.get_account(addr)
+    if acc.public_balance < amount {
+        fail PrivateLedgerError { msg: "insufficient public balance for encrypt" }
+    }
+    private_ledger_verify_zero(wallet_seed, tx_hash, epoch_id, "encrypt_zero")?
+
+    let delta_ct = fhe_encrypt_balance(wallet_seed, amount, tx_hash, epoch_id, "encrypt") catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    let next_ct = if is_fhe_cipher(acc.encrypted_balance) {
+        fhe_add_balances(wallet_seed, acc.encrypted_balance, delta_ct) catch {
+            FheError { msg } => fail PrivateLedgerError { msg }
+        }
+    } else {
+        delta_ct
+    }
+
+    acc.public_balance -= amount
+    acc.encrypted_balance = next_ct.clone()
+    acc.decrypt_allowance += amount
+    acc.nonce += 1
+    st.accounts.insert(addr.clone(), move acc)
+    next_ct
+}
+
+pub fn private_ledger_decrypt(
+    mut st: PrivateLedgerState,
+    addr: str,
+    wallet_seed: [u8; 32],
+    amount: u64,
+    tx_hash: str,
+    epoch_id: u64,
+) -> str needs { PvacNative } fails { PrivateLedgerError } {
+    if amount == 0 {
+        fail PrivateLedgerError { msg: "decrypt amount must be positive" }
+    }
+    let acc = st.get_account(addr)
+    if !is_fhe_cipher(acc.encrypted_balance) {
+        fail PrivateLedgerError { msg: "no encrypted balance to decrypt" }
+    }
+    if amount > acc.decrypt_allowance {
+        fail PrivateLedgerError { msg: "decrypt amount exceeds decrypt_allowance" }
+    }
+    let current_plain = fhe_decrypt_balance(wallet_seed, acc.encrypted_balance) catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    if current_plain < amount {
+        fail PrivateLedgerError { msg: "insufficient encrypted balance" }
+    }
+    private_ledger_verify_zero(wallet_seed, tx_hash, epoch_id, "decrypt_zero")?
+
+    let sub_ct = fhe_encrypt_balance(wallet_seed, amount, tx_hash, epoch_id, "decrypt") catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    let next_ct = fhe_sub_balances(wallet_seed, acc.encrypted_balance, sub_ct) catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+
+    acc.public_balance += amount
+    acc.encrypted_balance = next_ct.clone()
+    acc.decrypt_allowance -= amount
+    acc.nonce += 1
+    st.accounts.insert(addr.clone(), move acc)
+    next_ct
+}
+
+pub fn private_ledger_transfer(
+    mut st: PrivateLedgerState,
+    from_addr: str,
+    to_addr: str,
+    wallet_seed: [u8; 32],
+    amount: u64,
+    tx_hash: str,
+    epoch_id: u64,
+) -> (str, str) needs { PvacNative } fails { PrivateLedgerError } {
+    if amount == 0 {
+        fail PrivateLedgerError { msg: "private transfer amount must be positive" }
+    }
+    if from_addr == to_addr {
+        fail PrivateLedgerError { msg: "cannot private transfer to self" }
+    }
+    let sender = st.get_account(from_addr)
+    if !is_fhe_cipher(sender.encrypted_balance) {
+        fail PrivateLedgerError { msg: "sender has no encrypted balance" }
+    }
+    let sender_plain = fhe_decrypt_balance(wallet_seed, sender.encrypted_balance) catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    if sender_plain < amount {
+        fail PrivateLedgerError { msg: "insufficient sender encrypted balance" }
+    }
+    private_ledger_verify_zero(wallet_seed, tx_hash, epoch_id, "transfer_zero")?
+
+    let delta_ct = fhe_encrypt_balance(wallet_seed, amount, tx_hash, epoch_id, "transfer") catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    let sender_next = fhe_sub_balances(wallet_seed, sender.encrypted_balance, delta_ct) catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    sender.encrypted_balance = sender_next.clone()
+    if sender.decrypt_allowance >= amount {
+        sender.decrypt_allowance -= amount
+    } else {
+        sender.decrypt_allowance = 0
+    }
+    sender.nonce += 1
+    st.accounts.insert(from_addr.clone(), move sender)
+
+    let recip = st.get_account(to_addr)
+    let recip_next = if is_fhe_cipher(recip.encrypted_balance) {
+        fhe_add_balances(wallet_seed, recip.encrypted_balance, delta_ct) catch {
+            FheError { msg } => fail PrivateLedgerError { msg }
+        }
+    } else {
+        delta_ct
+    }
+    recip.encrypted_balance = recip_next.clone()
+    recip.decrypt_allowance += amount
+    st.accounts.insert(to_addr.clone(), move recip)
+    (sender_next, recip_next)
+}
+
+pub fn private_ledger_stealth_send(
+    mut st: PrivateLedgerState,
+    from_addr: str,
+    recipient_tag: str,
+    wallet_seed: [u8; 32],
+    amount: u64,
+    tx_hash: str,
+    epoch_id: u64,
+) -> str needs { PvacNative } fails { PrivateLedgerError } {
+    if amount == 0 {
+        fail PrivateLedgerError { msg: "stealth amount must be positive" }
+    }
+    let sender = st.get_account(from_addr)
+    if !is_fhe_cipher(sender.encrypted_balance) {
+        fail PrivateLedgerError { msg: "sender has no encrypted balance" }
+    }
+    let sender_plain = fhe_decrypt_balance(wallet_seed, sender.encrypted_balance) catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    if sender_plain < amount {
+        fail PrivateLedgerError { msg: "insufficient sender encrypted balance for stealth" }
+    }
+    private_ledger_verify_zero(wallet_seed, tx_hash, epoch_id, "stealth_zero")?
+
+    let note_ct = fhe_encrypt_balance(wallet_seed, amount, tx_hash, epoch_id, "stealth_note") catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    let sender_next = fhe_sub_balances(wallet_seed, sender.encrypted_balance, note_ct) catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    sender.encrypted_balance = sender_next
+    if sender.decrypt_allowance >= amount {
+        sender.decrypt_allowance -= amount
+    } else {
+        sender.decrypt_allowance = 0
+    }
+    sender.nonce += 1
+    st.accounts.insert(from_addr.clone(), move sender)
+
+    let note_id = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("stealth|$tx_hash|$recipient_tag").view_of()))
+    st.stealth_notes.insert(note_id.clone(), PrivateLedgerStealthNote {
+        note_id: note_id.clone()
+        sender: from_addr.clone()
+        recipient_tag: recipient_tag.clone()
+        cipher: note_ct
+        claimed: false
+    })
+    note_id
+}
+
+pub fn private_ledger_stealth_claim(
+    mut st: PrivateLedgerState,
+    claimer_addr: str,
+    note_id: str,
+    nullifier: str,
+    wallet_seed: [u8; 32],
+) -> u64 needs { PvacNative } fails { PrivateLedgerError } {
+    if st.nullifiers.contains(nullifier) {
+        fail PrivateLedgerError { msg: "stealth nullifier already spent (double-claim)" }
+    }
+    let note = match st.stealth_notes.lookup(note_id) {
+        .Some(n) => n
+        .None => fail PrivateLedgerError { msg: "stealth note not found" }
+    }
+    if note.claimed {
+        fail PrivateLedgerError { msg: "stealth note already claimed" }
+    }
+    let note_amount = fhe_decrypt_balance(wallet_seed, note.cipher) catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+
+    let claimer = st.get_account(claimer_addr)
+    let next_ct = if is_fhe_cipher(claimer.encrypted_balance) {
+        fhe_add_balances(wallet_seed, claimer.encrypted_balance, note.cipher) catch {
+            FheError { msg } => fail PrivateLedgerError { msg }
+        }
+    } else {
+        note.cipher.clone()
+    }
+    claimer.encrypted_balance = next_ct
+    claimer.decrypt_allowance += note_amount
+    claimer.nonce += 1
+    st.accounts.insert(claimer_addr.clone(), move claimer)
+
+    note.claimed = true
+    st.stealth_notes.insert(note_id.clone(), move note)
+    let _ = st.nullifiers.insert(nullifier.clone())
+    note_amount
+}
+
+pub fn private_ledger_slot_put(
+    mut st: PrivateLedgerState,
+    key: str,
+    cipher: str,
+    epoch_id: u64,
+) fails { PrivateLedgerError } {
+    let raw = decode_fhe_raw(cipher) catch {
+        FheError { msg } => fail PrivateLedgerError { msg }
+    }
+    if raw.len() < 32 {
+        fail PrivateLedgerError { msg: "invalid PVAC slot ciphertext length" }
+    }
+    st.slots.insert(key.clone(), PrivateLedgerSlot {
+        key: key.clone()
+        cipher: cipher.clone()
+        epoch_updated: epoch_id
+    })
+}
+
+pub fn private_ledger_slot_get(st: PrivateLedgerState, key: str) -> Option<PrivateLedgerSlot> {
+    st.slots.lookup(key)
+}

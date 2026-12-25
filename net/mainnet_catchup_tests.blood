@@ -1,0 +1,271 @@
+// Hermetic unit + loopback TCP tests for net/mainnet_catchup.blood.
+
+priv fn test_make_finalize_bytes(chain_id: str, epoch_id: u64, state_root: [u8; 32], proposal_id: [u8; 32]) -> Vec<u8> {
+    let wf = OceWriter.new()
+    wf.put_str(chain_id)
+    wf.put_u64(epoch_id)
+    wf.put_u32(0u32)
+    // EpochHeader v4
+    wf.put_u16(4u16)
+    wf.put_str(chain_id)
+    wf.put_u64(epoch_id)
+    wf.put_hash32([1u8; 32])
+    wf.put_hash32([2u8; 32])
+    wf.put_hash32([3u8; 32])
+    wf.put_hash32(state_root)
+    wf.put_hash32([5u8; 32])
+    wf.put_str("octProposer")
+    wf.put_u64(173313500)
+    wf.put_u64(0)
+    wf.put_hash32(proposal_id)
+    wf.put_u32(0u32)
+    wf.put_u8(0u8)
+    std.bytes.Bytes.into_vec(move wf.buf)
+}
+
+priv fn test_make_catchup_record(
+    chain_id: str,
+    epoch_id: u64,
+    prev_root: [u8; 32],
+    state_root: [u8; 32],
+    proposal_id: [u8; 32],
+) -> MainnetCatchupEpochRecord fails { OceError } {
+    let fin_bytes = test_make_finalize_bytes(chain_id, epoch_id, state_root, proposal_id)
+    let fin_summary = mainnet_decode_finalize_summary(fin_bytes.view_of())?
+    MainnetCatchupEpochRecord {
+        epoch_id
+        prev_state_root: prev_root
+        state_root
+        tx_list_hash: [2u8; 32]
+        tx_hashes: [[9u8; 32]]
+        txs_json: ["{\"nonce\":1}"]
+        receipt_root: [3u8; 32]
+        receipts_json: ["{\"ok\":true}"]
+        epoch_ts_bits: 0
+        creator_addr: "octProposer"
+        commit_round: 0u32
+        reward_source: MainnetCatchupRewardSource {
+            proposer_addr: "octProposer"
+            proposer_public_key: .None
+            members: [
+                MainnetCatchupRewardMember {
+                    address: "octProposer"
+                    public_key: .None
+                    weight: "100"
+                }
+            ]
+        }
+        finalize_bytes: move fin_bytes
+        validator_set_bytes: [0u8, 0u8, 0u8, 0u8, 0u8]
+        finalize_summary: move fin_summary
+    }
+}
+
+test "mainnet catchup epoch_root and bundle roundtrip and Ed25519 verify" {
+    let seed: [u8; 32] = [31u8; 32]
+    let pk = std.crypto.ed25519_public(seed)
+    let root = hash("sr", std.bytes.of_str("epoch-2877000").view_of())
+
+    let q = MainnetCatchupEpochRootQuery { chain_id: "octra-mainnet", epoch_id: 2877000 }
+    let q_dec = mainnet_catchup_decode_epoch_root_query(mainnet_catchup_encode_epoch_root_query(q).view_of())?
+    assert q_dec.chain_id == "octra-mainnet" && q_dec.epoch_id == 2877000
+
+    let resp = MainnetCatchupEpochRootResponse {
+        chain_id: "octra-mainnet"
+        epoch_id: 2877000
+        state_root: .Some(root)
+        responder_addr: address_from_seed(seed)
+        responder_head_epoch: 2877010
+        signature: [0u8; 64]
+    }
+    resp.signature = std.crypto.ed25519_sign_bytes(seed, mainnet_catchup_epoch_root_sign_bytes(resp))
+    let resp_wire = mainnet_catchup_encode_epoch_root_response(resp)
+    let resp_dec = mainnet_catchup_decode_epoch_root_response(resp_wire.view_of())?
+    assert resp_dec.epoch_id == 2877000 && resp_dec.responder_head_epoch == 2877010
+    assert mainnet_catchup_verify_epoch_root_response(resp_dec, pk)
+
+    let pid = hash("pid", std.bytes.of_str("p-2877000").view_of())
+    let bq = MainnetCatchupBundleQuery { chain_id: "octra-mainnet", epoch_id: 2877000, proposal_id: pid }
+    let bq_dec = mainnet_catchup_decode_bundle_query(mainnet_catchup_encode_bundle_query(bq).view_of())?
+    assert bq_dec.epoch_id == 2877000
+
+    let br = MainnetCatchupBundleResponse {
+        chain_id: "octra-mainnet"
+        epoch_id: 2877000
+        proposal_id: pid
+        responder_addr: address_from_seed(seed)
+        tx_hashes: [[4u8; 32]]
+        txs_json: ["{\"amount\":\"1\"}"]
+        receipts_json: ["{\"status\":\"ok\"}"]
+        signature: [0u8; 64]
+    }
+    br.signature = std.crypto.ed25519_sign_bytes(seed, mainnet_catchup_bundle_sign_bytes(br))
+    let br_wire = mainnet_catchup_encode_bundle_response(br)
+    let br_dec = mainnet_catchup_decode_bundle_response(br_wire.view_of())?
+    assert br_dec.tx_hashes.len() == 1 && br_dec.txs_json.len() == 1 && br_dec.receipts_json.len() == 1
+    assert mainnet_catchup_verify_bundle_response(br_dec, pk)
+}
+
+test "mainnet catchup range V2 encode decode verify and chain check" {
+    let seed: [u8; 32] = [32u8; 32]
+    let pk = std.crypto.ed25519_public(seed)
+    let req_id = mainnet_catchup_make_complete_request_id(hash("req", std.bytes.of_str("r1").view_of()))
+    assert mainnet_catchup_is_complete_request_id(req_id)
+
+    let rq = MainnetCatchupRangeV2Query {
+        chain_id: "octra-mainnet"
+        request_id: req_id
+        from_epoch: 100
+        max_epochs: 2u32
+    }
+    let rq_dec = mainnet_catchup_decode_range_query(mainnet_catchup_encode_range_query(rq).view_of())?
+    assert rq_dec.from_epoch == 100 && rq_dec.max_epochs == 2u32
+    assert mainnet_catchup_is_complete_request_id(rq_dec.request_id)
+
+    let r0 = hash("r", std.bytes.of_str("99").view_of())
+    let r1 = hash("r", std.bytes.of_str("100").view_of())
+    let r2 = hash("r", std.bytes.of_str("101").view_of())
+    let rec1 = test_make_catchup_record("octra-mainnet", 100, r0, r1, [11u8; 32])?
+    let rec2 = test_make_catchup_record("octra-mainnet", 101, r1, r2, [12u8; 32])?
+
+    let resp = MainnetCatchupRangeResponse {
+        chain_id: "octra-mainnet"
+        request_id: req_id
+        status: "ok"
+        error_code: .None
+        records: [move rec1, move rec2]
+        next_epoch: .Some(102)
+        responder_addr: address_from_seed(seed)
+        signature: [0u8; 64]
+    }
+    resp.signature = std.crypto.ed25519_sign_bytes(seed, mainnet_catchup_range_response_complete_sign_bytes(100, resp))
+
+    let wire = mainnet_catchup_encode_range_response_full(resp)
+    let dec = mainnet_catchup_decode_range_response_full(wire.view_of())?
+    assert dec.status == "ok" && dec.records.len() == 2
+    assert mainnet_catchup_verify_range_response_full(100, dec, pk)
+    assert mainnet_catchup_verify_chain(dec.records)
+
+    // Broken state_root link must fail chain verification.
+    dec.records[1].prev_state_root[0] = dec.records[1].prev_state_root[0] ^ 0xffu8
+    assert !mainnet_catchup_verify_chain(dec.records)
+
+    // Out-of-range max_epochs (0) must fail decode.
+    let bad_q = MainnetCatchupRangeV2Query { chain_id: "octra-mainnet", request_id: req_id, from_epoch: 100, max_epochs: 0u32 }
+    let bad_ok = try {
+        let _ = mainnet_catchup_decode_range_query(mainnet_catchup_encode_range_query(bad_q).view_of())?
+        true
+    } catch { OceError { .. } => false }
+    assert !bad_ok
+}
+
+test "live loopback tcp mainnet catchup sync_window with PING and async gossip" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let srv_seed: [u8; 32] = [41u8; 32]
+        let cli_seed: [u8; 32] = [42u8; 32]
+        let cfg_hash = hash32_from_hex("6b59d1b4b8f0236ba84ca6ef92cc6d11186a5b6c2fbdeeed4c6bcf02ad67ee71")?
+        let r99 = hash("r", std.bytes.of_str("99").view_of())
+        let r100 = hash("r", std.bytes.of_str("100").view_of())
+        let r101 = hash("r", std.bytes.of_str("101").view_of())
+
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        let srv_pong_ok = false
+        let synced_count: u64 = 0
+        let chain_ok = false
+
+        scope {
+            let srv = fork {
+                try {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer { std.sys.Net.close_quiet(move conn) }
+
+                    // 1. Complete 3-way binary OCE1 mainnet handshake
+                    let hf = recv_frame_tcp(conn)?
+                    let cli_hello = decode_p2p_hello(hf.payload.view_of())?
+                    let srv_hello = make_signed_p2p_hello("octra-mainnet", cfg_hash, port, 101, r101, [55u8; 32], srv_seed)
+                    let ack = P2pHelloAck { hello: srv_hello, challenge_nonce: cli_hello.nonce, signature: [0u8; 64] }
+                    ack.signature = std.crypto.ed25519_sign_bytes(srv_seed, p2p_hello_ack_sign_bytes(ack))
+                    let aw = OceWriter.new()
+                    put_p2p_hello(mut aw, ack.hello)
+                    aw.put_hash32(ack.challenge_nonce)
+                    aw.put_sig64(ack.signature)
+                    send_frame_tcp(conn, Frame { msg_type: MSG_HELLO_ACK, payload: std.bytes.Bytes.into_vec(move aw.buf) })?
+                    let _fin = recv_frame_tcp(conn)?
+
+                    // 2. Send async PING + gossip before answering catchup query
+                    send_frame_tcp(conn, Frame { msg_type: MSG_PING, payload: [1u8, 2u8, 3u8] })?
+                    send_frame_tcp(conn, Frame { msg_type: MSG_GET_PEERS, payload: [] })?
+
+                    // Expect QUERY_CATCHUP_RANGE_V2 and PONG (in either order)
+                    let got_pong = false
+                    let got_query: Option<MainnetCatchupRangeV2Query> = .None
+                    for _ in 0..2u64 {
+                        let f = recv_frame_tcp(conn)?
+                        if f.msg_type == MSG_PONG && f.payload.len() == 3 {
+                            got_pong = true
+                        } else if f.msg_type == MSG_QUERY_CATCHUP_RANGE_V2 {
+                            got_query = .Some(mainnet_catchup_decode_range_query(f.payload.view_of())?)
+                        }
+                    }
+                    if got_query is .Some(q) {
+                        let rec1 = test_make_catchup_record("octra-mainnet", 100, r99, r100, [11u8; 32])?
+                        let rec2 = test_make_catchup_record("octra-mainnet", 101, r100, r101, [12u8; 32])?
+                        let resp = MainnetCatchupRangeResponse {
+                            chain_id: "octra-mainnet"
+                            request_id: q.request_id
+                            status: "ok"
+                            error_code: .None
+                            records: [move rec1, move rec2]
+                            next_epoch: .Some(102)
+                            responder_addr: address_from_seed(srv_seed)
+                            signature: [0u8; 64]
+                        }
+                        resp.signature = std.crypto.ed25519_sign_bytes(
+                            srv_seed,
+                            mainnet_catchup_range_response_complete_sign_bytes(q.from_epoch, resp),
+                        )
+                        let pl = mainnet_catchup_encode_range_response_full(resp)
+                        send_frame_tcp(conn, Frame { msg_type: MSG_CATCHUP_RANGE_RESPONSE_V2, payload: move pl })?
+                    }
+                    got_pong
+                } catch {
+                    FrameError { .. } => false
+                    OceError { .. } => false
+                    std.sys.IoError { .. } => false
+                }
+            }
+
+            let cfg = default_config()
+            cfg.chain_id = "octra-mainnet"
+            cfg.consensus_config_hash = "6b59d1b4b8f0236ba84ca6ef92cc6d11186a5b6c2fbdeeed4c6bcf02ad67ee71"
+            let res = try {
+                let w = mainnet_catchup_sync_window(
+                    std.sys.SocketAddr.localhost(port),
+                    cfg,
+                    cli_seed,
+                    [77u8; 32],
+                    100,
+                    101,
+                )?
+                synced_count = w.records.len()
+                chain_ok = w.chain_valid
+                true
+            } catch {
+                FrameError { .. } => false
+                OceError { .. } => false
+                std.sys.IoError { .. } => false
+                std.Malformed { .. } => false
+            }
+            srv_pong_ok = std.tasks.Task.join_ok(move srv)
+            assert res
+        }
+
+        assert srv_pong_ok
+        assert synced_count == 2
+        assert chain_ok
+    }
+}

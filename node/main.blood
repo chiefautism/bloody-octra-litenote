@@ -545,7 +545,7 @@ priv fn cmd_fhe_demo() -> u8 needs { std.sys.Stdio, PvacNative } {
         FheError { msg } => { write_line("fhe encrypt error: $msg"); return 1u8 }
     }
     let c250 = fhe_encrypt_balance(seed, 250, "demo2", 1, "deposit") catch {
-        FheError { msg } => { write_line("fhe encrypt error: $msg"); return 1u8 }
+        FheError { msg } => { write_line("fhe add error: $msg"); return 1u8 }
     }
     let csum = fhe_add_balances(seed, c1000, c250) catch {
         FheError { msg } => { write_line("fhe add error: $msg"); return 1u8 }
@@ -557,11 +557,375 @@ priv fn cmd_fhe_demo() -> u8 needs { std.sys.Stdio, PvacNative } {
     0u8
 }
 
+priv fn fetch_manifest_text(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.Command {
+        program: "curl"
+        args: ["-fsSL", "--max-time", "60", url.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 65000000000
+    }
+    let res = std.sys.run_bytes(cmd, 33554432)?
+    std.text.from_utf8(res.stdout)?
+}
+
+priv fn json_extract_str_after(raw: str, key: str, start: u64) -> Option<str> {
+    let pat = "\"$key\""
+    let found = raw.find_from(pat, start) catch { NotFound { .. } => return .None }
+    let colon = raw.find_from(":", found + pat.len()) catch { NotFound { .. } => return .None }
+    let q1 = raw.find_from("\"", colon + 1) catch { NotFound { .. } => return .None }
+    let q2 = raw.find_from("\"", q1 + 1) catch { NotFound { .. } => return .None }
+    .Some(raw[q1 + 1..q2].clone())
+}
+
+priv fn extract_ledger_dat_chunk_shas(manifest_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pat = "\"path\":\"ledger.dat\""
+    let start = manifest_json.find(pat) catch {
+        NotFound { .. } => {
+            let pat2 = "\"path\": \"ledger.dat\""
+            manifest_json.find(pat2) catch { NotFound { .. } => return out }
+        }
+    }
+    let chunks_pos = manifest_json.find_from("\"chunks\"", start) catch { NotFound { .. } => return out }
+    let arr_start = manifest_json.find_from("[", chunks_pos) catch { NotFound { .. } => return out }
+    let arr_end = manifest_json.find_from("]", arr_start) catch { NotFound { .. } => return out }
+    let slice = manifest_json[arr_start..arr_end + 1].clone()
+    let pos: u64 = 0
+    while pos < slice.len() {
+        let found = slice.find_from("\"sha256\"", pos) catch { NotFound { .. } => break }
+        let colon = slice.find_from(":", found + 8) catch { NotFound { .. } => break }
+        let q1 = slice.find_from("\"", colon + 1) catch { NotFound { .. } => break }
+        let q2 = slice.find_from("\"", q1 + 1) catch { NotFound { .. } => break }
+        out.push(slice[q1 + 1..q2].clone())
+        pos = q2 + 1
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct StreamLedgerSummary {
+    pub snapshot_id: str
+    pub epoch_id: u64
+    pub chunks_verified: u64
+    pub total_chunks: u64
+    pub bytes_streamed: u64
+    pub nodes: u64
+    pub values: u64
+    pub accounts: u64
+    pub max_stack_depth: u64
+    pub computed_root_hex: str
+    pub expected_root_hex: str
+    pub root_matches: bool
+}
+
+priv fn cmd_stream_ledger_dat(
+    base_url: str,
+    max_chunks: u64,
+    save_path_opt: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let manifest_url = "$base_url/state-sync/manifest"
+    let raw = fetch_manifest_text(manifest_url) catch {
+        std.sys.IoError { .. } => { write_line("{\"error\":\"io\",\"message\":\"failed to fetch manifest\"}"); return 1u8 }
+        std.Malformed { .. } => { write_line("{\"error\":\"utf8\",\"message\":\"manifest not utf-8\"}"); return 1u8 }
+    }
+    let snapshot_id = json_extract_str_after(raw, "snapshot_id", 0) ?? ""
+    if snapshot_id.is_empty() {
+        write_line("{\"error\":\"manifest\",\"message\":\"missing snapshot_id\"}")
+        return 1u8
+    }
+    let expected_root = json_extract_str_after(raw, "ledger_state_root", 0)
+        ?? (json_extract_str_after(raw, "state_root", 0) ?? "")
+    let shas = extract_ledger_dat_chunk_shas(raw)
+    if shas.len() == 0 {
+        write_line("{\"error\":\"manifest\",\"message\":\"no ledger.dat chunks found in manifest\"}")
+        return 1u8
+    }
+    let report = ledger_stream_fetch_and_hash(
+        base_url,
+        snapshot_id,
+        0,
+        expected_root,
+        shas,
+        max_chunks,
+        save_path_opt,
+    ) catch {
+        std.sys.IoError { .. } => { write_line("{\"error\":\"io\",\"message\":\"chunk stream io failed\"}"); return 1u8 }
+        LedgerStreamError { msg } => { write_line("{\"error\":\"stream\",\"message\":\"$msg\"}"); return 1u8 }
+    }
+    let matches = !report.expected_ledger_root.is_empty() && report.computed_root_hex == report.expected_ledger_root
+    let summary = StreamLedgerSummary {
+        snapshot_id: report.snapshot_id
+        epoch_id: report.epoch_id
+        chunks_verified: report.chunks_fetched
+        total_chunks: report.total_chunks
+        bytes_streamed: report.bytes_streamed
+        nodes: report.nodes_count
+        values: report.values_count
+        accounts: report.accounts_count
+        max_stack_depth: report.max_stack_depth
+        computed_root_hex: report.computed_root_hex
+        expected_root_hex: report.expected_ledger_root
+        root_matches: matches
+    }
+    write_line(std.json.encode(summary))
+    0u8
+}
+
+priv fn cmd_mainnet_catchup(
+    endpoint: str,
+    cfg_path: str,
+    cfg_hash_hex: str,
+    from_epoch: u64,
+    to_epoch: u64,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let addr = std.sys.SocketAddr.parse(endpoint) catch {
+        std.Malformed { .. } => { write_line("{\"error\":\"invalid_endpoint\"}"); return 1u8 }
+    }
+    let cfg = load_network_env(cfg_path) catch {
+        std.sys.IoError { .. } => { write_line("{\"error\":\"cannot_read_env\"}"); return 1u8 }
+        std.Malformed { .. } => { write_line("{\"error\":\"invalid_utf8_env\"}"); return 1u8 }
+    }
+    cfg.consensus_config_hash = cfg_hash_hex.clone()
+    let seed = std.crypto.ed25519_keygen() catch {
+        std.os.Errno { .. } => { write_line("{\"error\":\"keygen_failed\"}"); return 1u8 }
+    }
+    let nonce = std.crypto.ed25519_keygen() catch {
+        std.os.Errno { .. } => { write_line("{\"error\":\"nonce_failed\"}"); return 1u8 }
+    }
+    let start_ep = from_epoch
+    let end_ep = to_epoch
+    if start_ep == 0 || end_ep == 0 {
+        let ack = dial_octra_devnet_peer(addr, cfg, seed, nonce) catch {
+            FrameError { msg } => { write_line("{\"error\":\"frame:$msg\"}"); return 1u8 }
+            OceError { msg } => { write_line("{\"error\":\"oce1:$msg\"}"); return 1u8 }
+            std.sys.IoError { .. } => { write_line("{\"error\":\"io\"}"); return 1u8 }
+            std.Malformed { .. } => { write_line("{\"error\":\"malformed_hash\"}"); return 1u8 }
+        }
+        let best = ack.hello.best_epoch
+        start_ep = if best > 3 { best - 3 } else { 1 }
+        end_ep = if best > 1 { best - 1 } else { 1 }
+    }
+    let res = mainnet_catchup_sync_window(addr, cfg, seed, nonce, start_ep, end_ep) catch {
+        FrameError { msg } => { write_line("{\"error\":\"frame:$msg\"}"); return 1u8 }
+        OceError { msg } => { write_line("{\"error\":\"oce1:$msg\"}"); return 1u8 }
+        std.sys.IoError { .. } => { write_line("{\"error\":\"io\"}"); return 1u8 }
+        std.Malformed { .. } => { write_line("{\"error\":\"malformed\"}"); return 1u8 }
+    }
+    write_line("{\"event\":\"mainnet_catchup\",\"peer_addr\":\"${res.peer_addr}\",\"peer_best_epoch\":${res.peer_best_epoch},\"from_epoch\":$start_ep,\"to_epoch\":$end_ep,\"records\":${res.records.len()},\"sig_valid\":true,\"chain_valid\":${res.chain_valid}}")
+    for i in 0..res.records.len() {
+        let rec = res.records[i]
+        let sr = std.enc.hex_32(rec.state_root)
+        let pid = std.enc.hex_32(rec.finalize_summary.proposal_id)
+        write_line("{\"event\":\"catchup_record\",\"index\":$i,\"epoch_id\":${rec.epoch_id},\"tx_count\":${rec.tx_hashes.len()},\"precommits\":${rec.finalize_summary.precommit_count},\"state_root\":\"$sr\",\"proposal_id\":\"$pid\"}")
+    }
+    0u8
+}
+
+priv fn cmd_zk_demo() -> u8 needs { std.sys.Stdio, ZkNative, PvacNative } {
+    zk_init() catch {
+        ZkError { msg } => { write_line("{\"error\":\"zk_init\",\"message\":\"$msg\"}"); return 1u8 }
+    }
+    let n_pub: u32 = 2u32
+    let vk: Vec<u8> = Vec.with_capacity(zk_vk_size_for_inputs(n_pub))
+    for _ in 0..zk_vk_size_for_inputs(n_pub) { vk.push(0u8) }
+    let proof: Vec<u8> = Vec.with_capacity(ZK_PROOF_SIZE)
+    for _ in 0..ZK_PROOF_SIZE { proof.push(0u8) }
+    let inputs: Vec<u8> = Vec.with_capacity(n_pub.to_u64() * ZK_FE_SIZE)
+    for _ in 0..(n_pub.to_u64() * ZK_FE_SIZE) { inputs.push(0u8) }
+
+    let gen_rc = ZkNative.make_valid_groth16_bn254(
+        n_pub,
+        mut vk.items.slice_mut(0, vk.len()),
+        mut proof.items.slice_mut(0, proof.len()),
+        mut inputs.items.slice_mut(0, inputs.len()),
+    )
+    if gen_rc != 1i32 {
+        write_line("{\"error\":\"zk_gen\",\"message\":\"failed to generate BN254 Groth16 proof\"}")
+        return 1u8
+    }
+    let valid_ok = zk_groth16_verify_bn254(vk.view_of(), proof.view_of(), inputs.view_of()) catch {
+        ZkError { msg } => { write_line("{\"error\":\"zk_verify\",\"message\":\"$msg\"}"); return 1u8 }
+    }
+    proof[10] = proof[10] ^ 1u8
+    let tampered_ok = zk_groth16_verify_bn254(vk.view_of(), proof.view_of(), inputs.view_of()) catch {
+        ZkError { msg } => { write_line("{\"error\":\"zk_verify\",\"message\":\"$msg\"}"); return 1u8 }
+    }
+
+    // Real C++17 PVAC FHE private_ledger cycle: Encrypt(1000) -> PrivateTransfer(250) -> Decrypt(750)
+    let seed = std.crypto.sha256(std.bytes.of_str("octra-priv-demo-1").view_of())
+    let st = PrivateLedgerState.new()
+    let alice = "octAliceZkDemo1"
+    let bob = "octBobZkDemo2"
+    st.credit_public(alice, 2000)
+    let _ = private_ledger_encrypt(mut st, alice, seed, 1000, "demo-enc-1", 10) catch {
+        PrivateLedgerError { msg } => { write_line("{\"error\":\"pvac_enc\",\"message\":\"$msg\"}"); return 1u8 }
+    }
+    let (_, bob_ct) = private_ledger_transfer(mut st, alice, bob, seed, 250, "demo-xfer-2", 11) catch {
+        PrivateLedgerError { msg } => { write_line("{\"error\":\"pvac_xfer\",\"message\":\"$msg\"}"); return 1u8 }
+    }
+    let _ = private_ledger_decrypt(mut st, alice, seed, 750, "demo-dec-3", 12) catch {
+        PrivateLedgerError { msg } => { write_line("{\"error\":\"pvac_dec\",\"message\":\"$msg\"}"); return 1u8 }
+    }
+    let alice_enc = fhe_decrypt_balance(seed, st.get_account(alice).encrypted_balance) catch {
+        FheError { msg } => { write_line("{\"error\":\"fhe_dec\",\"message\":\"$msg\"}"); return 1u8 }
+    }
+    let bob_enc = fhe_decrypt_balance(seed, bob_ct) catch {
+        FheError { msg } => { write_line("{\"error\":\"fhe_dec\",\"message\":\"$msg\"}"); return 1u8 }
+    }
+    let alice_pub = st.get_account(alice).public_balance
+    write_line("{\"bn254_groth16_n_public\":2,\"valid_proof_verified\":$valid_ok,\"tampered_proof_verified\":$tampered_ok,\"pvac_alice_public\":$alice_pub,\"pvac_alice_encrypted\":$alice_enc,\"pvac_bob_encrypted\":$bob_enc}")
+    if valid_ok && !tampered_ok && alice_pub == 1750 && alice_enc == 0 && bob_enc == 250 { 0u8 } else { 1u8 }
+}
+
+priv fn demo_push_leb(mut out: std.bytes.Bytes, value: u32) {
+    let v = value
+    loop () {
+        let byte = (v & 0x7fu32).to_u8()
+        v = v >> 7
+        if v == 0u32 { out.push_byte(byte); break }
+        out.push_byte(byte | 0x80u8)
+        continue()
+    }
+}
+
+priv fn demo_push_sec(mut out: std.bytes.Bytes, sec_id: u8, body: [u8]) {
+    out.push_byte(sec_id)
+    demo_push_leb(mut out, body.len().to_u32())
+    out.push_bytes(body)
+}
+
+priv fn demo_push_str(mut out: std.bytes.Bytes, s: str) {
+    demo_push_leb(mut out, s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn build_demo_counter_wasm() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])
+    let tsec = std.bytes.Bytes.new()
+    tsec.push_bytes([
+        3u8,
+        0x60u8, 4u8, 0x7fu8, 0x7fu8, 0x7fu8, 0x7fu8, 1u8, 0x7fu8,
+        0x60u8, 2u8, 0x7fu8, 0x7fu8, 1u8, 0x7fu8,
+        0x60u8, 1u8, 0x7fu8, 1u8, 0x7fu8,
+    ])
+    demo_push_sec(mut out, 1u8, tsec.view_of())
+
+    let isec = std.bytes.Bytes.new()
+    isec.push_byte(3u8)
+    demo_push_str(mut isec, "octra"); demo_push_str(mut isec, "state_get"); isec.push_bytes([0x00u8, 0u8])
+    demo_push_str(mut isec, "octra"); demo_push_str(mut isec, "state_set"); isec.push_bytes([0x00u8, 0u8])
+    demo_push_str(mut isec, "octra"); demo_push_str(mut isec, "emit_event"); isec.push_bytes([0x00u8, 1u8])
+    demo_push_sec(mut out, 2u8, isec.view_of())
+
+    demo_push_sec(mut out, 3u8, [2u8, 2u8, 2u8])
+    demo_push_sec(mut out, 5u8, [1u8, 0x01u8, 1u8, 4u8])
+
+    let esec = std.bytes.Bytes.new()
+    esec.push_byte(2u8)
+    demo_push_str(mut esec, "increment"); esec.push_bytes([0x00u8, 3u8])
+    demo_push_str(mut esec, "write_then_trap"); esec.push_bytes([0x00u8, 4u8])
+    demo_push_sec(mut out, 7u8, esec.view_of())
+
+    let f3 = std.bytes.Bytes.new()
+    f3.push_bytes([1u8, 1u8, 0x7fu8])
+    f3.push_bytes([0x41u8, 0u8, 0x41u8, 5u8, 0x41u8, 0x80u8, 0x01u8, 0x41u8, 4u8, 0x10u8, 0u8])
+    f3.push_bytes([0x41u8, 4u8, 0x46u8, 0x04u8, 0x40u8, 0x41u8, 0x80u8, 0x01u8, 0x28u8, 2u8, 0u8, 0x21u8, 1u8, 0x0bu8])
+    f3.push_bytes([0x20u8, 1u8, 0x20u8, 0u8, 0x6au8, 0x21u8, 1u8])
+    f3.push_bytes([0x41u8, 0x80u8, 0x01u8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8])
+    f3.push_bytes([0x41u8, 0u8, 0x41u8, 5u8, 0x41u8, 0x80u8, 0x01u8, 0x41u8, 4u8, 0x10u8, 1u8, 0x1au8])
+    f3.push_bytes([0x41u8, 16u8, 0x41u8, 4u8, 0x10u8, 2u8, 0x1au8])
+    f3.push_bytes([0x20u8, 1u8, 0x0bu8])
+
+    let f4 = std.bytes.Bytes.new()
+    f4.push_byte(0u8)
+    f4.push_bytes([0x41u8, 0x80u8, 0x01u8, 0x20u8, 0u8, 0x36u8, 2u8, 0u8])
+    f4.push_bytes([0x41u8, 0u8, 0x41u8, 5u8, 0x41u8, 0x80u8, 0x01u8, 0x41u8, 4u8, 0x10u8, 1u8, 0x1au8])
+    f4.push_bytes([0x00u8, 0x0bu8])
+
+    let csec = std.bytes.Bytes.new()
+    csec.push_byte(2u8)
+    let f3v = std.bytes.Bytes.into_vec(move f3)
+    let f4v = std.bytes.Bytes.into_vec(move f4)
+    demo_push_leb(mut csec, f3v.len().to_u32()); csec.push_bytes(f3v.view_of())
+    demo_push_leb(mut csec, f4v.len().to_u32()); csec.push_bytes(f4v.view_of())
+    demo_push_sec(mut out, 10u8, csec.view_of())
+
+    let dsec = std.bytes.Bytes.new()
+    dsec.push_byte(2u8)
+    dsec.push_bytes([0u8, 0x41u8, 0u8, 0x0bu8, 5u8]); dsec.push_str("count")
+    dsec.push_bytes([0u8, 0x41u8, 16u8, 0x0bu8, 4u8]); dsec.push_str("tick")
+    demo_push_sec(mut out, 11u8, dsec.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn cmd_circle_wasm_demo() -> u8 needs { std.sys.Stdio } {
+    let rt = circle_runtime_new()
+    let wasm = build_demo_counter_wasm()
+    let (circle_id, code_hash) = circle_runtime_deploy(mut rt, "octDemoOwner", 1, wasm.view_of()) catch {
+        CircleRuntimeError { code, msg } => {
+            write_line("{\"error\":\"$code\",\"message\":\"$msg\"}")
+            return 1u8
+        }
+    }
+    let r1 = circle_runtime_call(
+        mut rt,
+        CircleRuntimeCallRequest {
+            circle_id: circle_id.clone()
+            caller: "octUser1"
+            origin: "octUser1"
+            method: "increment"
+            args: [.I32(10i32)]
+            epoch: 2884000
+            call_value: 0
+            balance: 100000
+            fuel_limit: 10000
+        },
+    )
+    let r2 = circle_runtime_call(
+        mut rt,
+        CircleRuntimeCallRequest {
+            circle_id: circle_id.clone()
+            caller: "octUser2"
+            origin: "octUser2"
+            method: "increment"
+            args: [.I32(32i32)]
+            epoch: 2884001
+            call_value: 0
+            balance: 100000
+            fuel_limit: 10000
+        },
+    )
+    let rtrap = circle_runtime_call(
+        mut rt,
+        CircleRuntimeCallRequest {
+            circle_id: circle_id.clone()
+            caller: "octUser3"
+            origin: "octUser3"
+            method: "write_then_trap"
+            args: [.I32(999i32)]
+            epoch: 2884002
+            call_value: 0
+            balance: 100000
+            fuel_limit: 10000
+        },
+    )
+    let final_count: u64 = match circle_runtime_get_state(rt, circle_id, "count") {
+        .Some(b) => if b.len() >= 1 { b[0].to_u64() } else { 0 }
+        .None => 0
+    }
+    let rollback_ok = !rtrap.ok && rtrap.error_code == "wasm_trap" && final_count == 42
+    write_line("{\"circle_id\":\"$circle_id\",\"code_hash\":\"$code_hash\",\"call1_ok\":${r1.ok},\"call1_fuel\":${r1.fuel_used},\"call2_ok\":${r2.ok},\"call2_fuel\":${r2.fuel_used},\"trap_error\":\"${rtrap.error_code}\",\"trap_fuel\":${rtrap.fuel_used},\"persisted_count_after_rollback\":$final_count,\"atomic_rollback_ok\":$rollback_ok}")
+    if r1.ok && r2.ok && rollback_ok { 0u8 } else { 1u8 }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, PvacNative } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PvacNative, ZkNative } {
         let args = std.os.args()
         if args.len() == 0 {
-            write_line("octra_node (Blood) — usage: octra_node <version|keygen|check-config PATH|verify-tx JSON|build-validator-bond SEED_HEX NONCE AMOUNT_MICRO TIMESTAMP|inspect-head HEAD_JSON|inspect-ledger-dat PATH [MAX_RECORDS]|p2p-ping IP:PORT|devnet-probe IP:PORT ENV [CFG_HASH]|mainnet-observe IP:PORT ENV CFG_HASH [MAX_FRAMES]|devnet-status IP:PORT|sync-verify MANIFEST ENV|verify-mainnet-finality FINALITY ENV|serve [HTTP_PORT] [NETWORK_ENV] [DATA_DIR] [P2P_PORT]|demo|fhe-demo>")
+            write_line("octra_node (Blood) — usage: octra_node <version|keygen|check-config PATH|verify-tx JSON|build-validator-bond SEED_HEX NONCE AMOUNT_MICRO TIMESTAMP|inspect-head HEAD_JSON|inspect-ledger-dat PATH [MAX_RECORDS]|stream-ledger-dat BASE_URL [MAX_CHUNKS] [SAVE_PATH]|p2p-ping IP:PORT|devnet-probe IP:PORT ENV [CFG_HASH]|mainnet-observe IP:PORT ENV CFG_HASH [MAX_FRAMES]|mainnet-catchup IP:PORT ENV CFG_HASH [FROM_EPOCH] [TO_EPOCH]|devnet-status IP:PORT|sync-verify MANIFEST ENV|verify-mainnet-finality FINALITY ENV|serve [HTTP_PORT] [NETWORK_ENV] [DATA_DIR] [P2P_PORT]|demo|fhe-demo|zk-demo|circle-wasm-demo>")
             return 0u8
         }
         let cmd = args[0]
@@ -628,6 +992,22 @@ pub fn main() -> u8 {
         }
         if cmd == "fhe-demo" {
             return cmd_fhe_demo()
+        }
+        if cmd == "zk-demo" {
+            return cmd_zk_demo()
+        }
+        if cmd == "circle-wasm-demo" {
+            return cmd_circle_wasm_demo()
+        }
+        if cmd == "stream-ledger-dat" && args.len() >= 2 {
+            let max_chunks: u64 = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 1 } else { 1 }
+            let save_path_opt: Option<str> = if args.len() >= 4 { .Some(args[3].clone()) } else { .None }
+            return cmd_stream_ledger_dat(args[1], max_chunks, save_path_opt)
+        }
+        if cmd == "mainnet-catchup" && args.len() >= 4 {
+            let from_ep: u64 = if args.len() >= 5 { std.num.parse_u64(args[4]) ?? 0 } else { 0 }
+            let to_ep: u64 = if args.len() >= 6 { std.num.parse_u64(args[5]) ?? 0 } else { 0 }
+            return cmd_mainnet_catchup(args[1], args[2], args[3], from_ep, to_ep)
         }
         write_line("unknown command: $cmd")
         1u8

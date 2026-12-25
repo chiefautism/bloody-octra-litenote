@@ -1,0 +1,267 @@
+// Octra mainnet circle_runtime transaction dispatch, policy enforcement,
+// scoped storage (`circle:<addr>:state:<key>`), and atomic savepoint/rollback.
+// Mirrors lite_node_mainnet/circle_runtime/{circle_exec.ml, circle_program.ml, circle_checks.ml, circle_runtime_storage.ml}
+// and lib/core/circle_wasm/circle_wasm_hfhe_policy.ml.
+
+pub const CIRCLE_RUNTIME_MAX_WASM_BYTES: u64 = 2097152
+pub const CIRCLE_RUNTIME_HFHE_MAX_REQUEST_BYTES: u64 = 16777216
+pub const CIRCLE_RUNTIME_HFHE_MAX_PUBKEY_ENCODED_BYTES: u64 = 7340032
+pub const CIRCLE_RUNTIME_HFHE_MAX_CIPHERTEXT_ENCODED_BYTES: u64 = 1048576
+pub const CIRCLE_RUNTIME_HFHE_MAX_COMMITMENT_ENCODED_BYTES: u64 = 64
+pub const CIRCLE_RUNTIME_HFHE_MAX_SEED_ENCODED_BYTES: u64 = 64
+
+pub struct CircleRuntimeError {
+    pub code: str
+    pub msg: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct CircleRuntimeHfhePolicy {
+    pub max_request_bytes: u64
+    pub max_pubkey_encoded_bytes: u64
+    pub max_ciphertext_encoded_bytes: u64
+    pub max_commitment_encoded_bytes: u64
+    pub max_seed_encoded_bytes: u64
+}
+
+pub fn circle_runtime_default_hfhe_policy() -> CircleRuntimeHfhePolicy {
+    CircleRuntimeHfhePolicy {
+        max_request_bytes: CIRCLE_RUNTIME_HFHE_MAX_REQUEST_BYTES
+        max_pubkey_encoded_bytes: CIRCLE_RUNTIME_HFHE_MAX_PUBKEY_ENCODED_BYTES
+        max_ciphertext_encoded_bytes: CIRCLE_RUNTIME_HFHE_MAX_CIPHERTEXT_ENCODED_BYTES
+        max_commitment_encoded_bytes: CIRCLE_RUNTIME_HFHE_MAX_COMMITMENT_ENCODED_BYTES
+        max_seed_encoded_bytes: CIRCLE_RUNTIME_HFHE_MAX_SEED_ENCODED_BYTES
+    }
+}
+
+pub fn circle_runtime_check_hfhe_policy(
+    policy: CircleRuntimeHfhePolicy,
+    request_len: u64,
+    ciphertext_len: u64,
+    commitment_len: u64,
+) fails { CircleRuntimeError } {
+    if request_len == 0 || request_len > policy.max_request_bytes {
+        fail CircleRuntimeError { code: "hfhe_request_size", msg: "hfhe request size out of bounds" }
+    }
+    if ciphertext_len == 0 || ciphertext_len > policy.max_ciphertext_encoded_bytes {
+        fail CircleRuntimeError { code: "hfhe_ciphertext_size", msg: "hfhe ciphertext size out of bounds" }
+    }
+    if commitment_len == 0 || commitment_len > policy.max_commitment_encoded_bytes {
+        fail CircleRuntimeError { code: "hfhe_commitment_size", msg: "hfhe commitment size out of bounds" }
+    }
+}
+
+pub fn circle_runtime_storage_key(circle_id: str, key: str) -> str {
+    "circle:$circle_id:state:$key"
+}
+
+pub fn circle_runtime_derive_address(owner: str, nonce: u64, code_hash: str) -> str {
+    let w = OceWriter.new()
+    w.put_str(owner)
+    w.put_u64(nonce)
+    w.put_str(code_hash)
+    let digest = hash("octra:circle_addr:v1", w.as_bytes())
+    address_from_pubkey_bytes(digest)
+}
+
+pub struct CircleRuntime {
+    pub store: CircleStore
+    pub bytecodes: Map<str, Vec<u8>>
+    pub state_kv: Map<str, Vec<u8>>
+    pub hfhe_policy: CircleRuntimeHfhePolicy
+}
+
+pub fn circle_runtime_new() -> CircleRuntime {
+    CircleRuntime {
+        store: CircleStore.new()
+        bytecodes: Map.new()
+        state_kv: Map.new()
+        hfhe_policy: circle_runtime_default_hfhe_policy()
+    }
+}
+
+// Validates WASM module structure, size bounds, export presence, and host import whitelist.
+pub fn circle_runtime_check_policy(raw_wasm: [u8]) -> CircleWasmModule fails { CircleRuntimeError } {
+    if raw_wasm.len() == 0 {
+        fail CircleRuntimeError { code: "empty_wasm", msg: "circle wasm bytecode is empty" }
+    }
+    if raw_wasm.len() > CIRCLE_RUNTIME_MAX_WASM_BYTES {
+        fail CircleRuntimeError { code: "wasm_too_large", msg: "circle wasm exceeds max size" }
+    }
+    let module = circle_wasm_parse_module(raw_wasm) catch {
+        CircleWasmError { code, msg } => fail CircleRuntimeError { code, msg }
+    }
+    for i in 0..module.imports.len() {
+        let imp = module.imports[i]
+        if !circle_wasm_is_allowed_host_import(imp.module_name, imp.field_name) {
+            fail CircleRuntimeError {
+                code: "disallowed_host_import"
+                msg: "host import not permitted: ${imp.module_name}.${imp.field_name}"
+            }
+        }
+    }
+    let has_func_export = for i in 0..module.exports.len() {
+        if module.exports[i].kind == .Func {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_func_export {
+        fail CircleRuntimeError { code: "no_exported_methods", msg: "circle wasm must export at least one function" }
+    }
+    module
+}
+
+pub fn circle_runtime_deploy(
+    mut rt: CircleRuntime,
+    owner: str,
+    nonce: u64,
+    raw_wasm: [u8],
+) -> (str, str) fails { CircleRuntimeError } {
+    let _ = circle_runtime_check_policy(raw_wasm)?
+    let code_hash = std.enc.hex_32(std.crypto.sha256(raw_wasm))
+    let circle_id = circle_runtime_derive_address(owner, nonce, code_hash)
+    rt.store.deploy_circle(circle_id, owner, code_hash) catch {
+        CircleError { code, msg } => fail CircleRuntimeError { code, msg }
+    }
+    let copy: Vec<u8> = Vec.with_capacity(raw_wasm.len())
+    for i in 0..raw_wasm.len() {
+        copy.push(raw_wasm[i])
+    }
+    rt.bytecodes.insert(circle_id.clone(), move copy)
+    (circle_id, code_hash)
+}
+
+pub fn circle_runtime_asset_put(
+    mut rt: CircleRuntime,
+    req: CircleAssetPut,
+) fails { CircleRuntimeError } {
+    rt.store.put_asset(req) catch {
+        CircleError { code, msg } => fail CircleRuntimeError { code, msg }
+    }
+}
+
+pub fn circle_runtime_get_state(rt: CircleRuntime, circle_id: str, key: str) -> Option<Vec<u8>> {
+    rt.state_kv.lookup(circle_runtime_storage_key(circle_id, key))
+}
+
+pub struct CircleRuntimeCallRequest {
+    pub circle_id: str
+    pub caller: str
+    pub origin: str
+    pub method: str
+    pub args: Vec<CircleWasmVal>
+    pub epoch: u64
+    pub call_value: u64
+    pub balance: u64
+    pub fuel_limit: u64
+}
+
+pub struct CircleRuntimeCallOutcome {
+    pub ok: bool
+    pub results: Vec<CircleWasmVal>
+    pub fuel_used: u64
+    pub events: Vec<str>
+    pub transcript_hash: str
+    pub error_code: str
+    pub error_msg: str
+}
+
+// Executes a Circle WASM entry point against an isolated savepoint of the circle's scoped state.
+// Commits state mutations ONLY on success; traps and out-of-fuel roll back atomically.
+pub fn circle_runtime_call(
+    mut rt: CircleRuntime,
+    req: CircleRuntimeCallRequest,
+) -> CircleRuntimeCallOutcome {
+    let bytecode = match rt.bytecodes.lookup(req.circle_id) {
+        .Some(b) => b
+        .None => return CircleRuntimeCallOutcome {
+            ok: false
+            results: []
+            fuel_used: 0
+            events: []
+            transcript_hash: ""
+            error_code: "circle_not_found"
+            error_msg: "circle bytecode not found: ${req.circle_id}"
+        }
+    }
+    let module = circle_wasm_parse_module(bytecode.view_of()) catch {
+        CircleWasmError { code, msg } => return CircleRuntimeCallOutcome {
+            ok: false
+            results: []
+            fuel_used: 0
+            events: []
+            transcript_hash: ""
+            error_code: code
+            error_msg: msg
+        }
+    }
+
+    // Build isolated savepoint of this circle's scoped keys: circle:<circle_id>:state:<key>
+    let prefix = "circle:${req.circle_id}:state:"
+    let scoped_keys = rt.state_kv.keys_view()
+    let existing_scoped: Vec<str> = []
+    let savepoint: Map<str, Vec<u8>> = Map.new()
+    for i in 0..scoped_keys.len() {
+        let full_key = scoped_keys[i]
+        if full_key.starts_with(prefix) {
+            let short_key = full_key[prefix.len()..full_key.len()].clone()
+            existing_scoped.push(full_key.clone())
+            if rt.state_kv.lookup(full_key) is .Some(val) {
+                savepoint.insert(move short_key, move val)
+            }
+        }
+    }
+
+    let env = CircleWasmHostEnv {
+        circle_id: req.circle_id.clone()
+        caller: req.caller.clone()
+        origin: req.origin.clone()
+        epoch: req.epoch
+        call_value: req.call_value
+        balance: req.balance
+        state: move savepoint
+        events: []
+        hfhe_transcript: []
+        fuel_limit: req.fuel_limit
+        fuel_used: 0
+    }
+
+    let exec_res = circle_wasm_execute(module, req.method, req.args, mut env) catch {
+        CircleWasmError { code, msg } => {
+            // Atomic rollback: rt.state_kv is completely untouched!
+            return CircleRuntimeCallOutcome {
+                ok: false
+                results: []
+                fuel_used: env.fuel_used
+                events: []
+                transcript_hash: ""
+                error_code: code
+                error_msg: msg
+            }
+        }
+    }
+
+    // Commit savepoint mutations atomically back to rt.state_kv
+    for i in 0..existing_scoped.len() {
+        let _ = rt.state_kv.remove(existing_scoped[i])
+    }
+    let new_keys = env.state.keys_view()
+    for i in 0..new_keys.len() {
+        let short_k = new_keys[i]
+        if env.state.lookup(short_k) is .Some(v) {
+            rt.state_kv.insert(circle_runtime_storage_key(req.circle_id, short_k), move v)
+        }
+    }
+
+    CircleRuntimeCallOutcome {
+        ok: true
+        results: exec_res.results
+        fuel_used: exec_res.fuel_used
+        events: exec_res.events
+        transcript_hash: exec_res.transcript_hash
+        error_code: ""
+        error_msg: ""
+    }
+}

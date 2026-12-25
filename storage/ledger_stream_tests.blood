@@ -1,0 +1,110 @@
+// Hermetic tests for cross-chunk Full64 streaming parser and O(depth) Irmin Merkle reducer.
+
+test "ledger_stream cross-chunk arbitrary byte splitting matches full decode and Irmin hash" {
+    let recs: Vec<LedgerDatRecord> = [
+        .Node(["accounts"]),
+        .Node(["accounts", "octAlice"]),
+        .Value {
+            path: ["accounts", "octAlice", "data"]
+            value: std.bytes.of_str("{\"balance\":\"1000\",\"nonce\":1}")
+        },
+        .Node(["accounts", "octBob"]),
+        .Value {
+            path: ["accounts", "octBob", "data"]
+            value: std.bytes.of_str("{\"balance\":\"2500\",\"nonce\":2}")
+        },
+        .Node(["meta"]),
+        .Value {
+            path: ["meta", "version"]
+            value: std.bytes.of_str("3")
+        },
+    ]
+    let full = ledger_dat_encode_image(.Full64, recs)
+
+    // Stream in tiny 7-byte chunks so EVERY header, path, length, and value crosses chunk boundaries!
+    let parser = ledger_stream_parser_new()
+    let reducer = ledger_stream_reducer_new()
+    let pos: u64 = 0
+    while pos < full.len() {
+        let end = if pos + 7 < full.len() { pos + 7 } else { full.len() }
+        let piece = full.slice(pos, end)
+        let decoded = ledger_stream_parser_push(mut parser, piece.view_of())?
+        for i in 0..decoded.len() {
+            ledger_stream_reducer_feed(mut reducer, decoded[i])?
+        }
+        pos = end
+    }
+    assert parser.reached_eof
+    assert parser.buf.len() == 0
+    assert parser.records_emitted == 7
+    assert reducer.nodes_count == 4
+    assert reducer.values_count == 3
+    assert reducer.accounts_count == 2
+    assert reducer.max_stack_depth == 3 // root -> accounts -> octAlice/octBob
+
+    let streamed_root = ledger_stream_reducer_finish(mut reducer)
+
+    // Independently compute expected root via irmin_hash_node
+    let alice_h = irmin_hash_node([
+        IrminHashEntry {
+            step: "data"
+            kind: .Contents
+            hash: irmin_hash_contents(std.bytes.of_str("{\"balance\":\"1000\",\"nonce\":1}").view_of())
+        },
+    ])
+    let bob_h = irmin_hash_node([
+        IrminHashEntry {
+            step: "data"
+            kind: .Contents
+            hash: irmin_hash_contents(std.bytes.of_str("{\"balance\":\"2500\",\"nonce\":2}").view_of())
+        },
+    ])
+    let accounts_h = irmin_hash_node([
+        IrminHashEntry { step: "octAlice", kind: .Node, hash: alice_h },
+        IrminHashEntry { step: "octBob", kind: .Node, hash: bob_h },
+    ])
+    let meta_h = irmin_hash_node([
+        IrminHashEntry {
+            step: "version"
+            kind: .Contents
+            hash: irmin_hash_contents(std.bytes.of_str("3").view_of())
+        },
+    ])
+    let expected_root = irmin_hash_node([
+        IrminHashEntry { step: "accounts", kind: .Node, hash: accounts_h },
+        IrminHashEntry { step: "meta", kind: .Node, hash: meta_h },
+    ])
+    assert streamed_root == expected_root
+    assert irmin_hash_to_hex(streamed_root).len() == 128
+}
+
+test "ledger_stream reducer handles > 256 accounts in O(depth) bounded stack" {
+    let recs: Vec<LedgerDatRecord> = [.Node(["accounts"])]
+    for i in 0..300 {
+        let name = if i < 10 { "acc_00$i" } else if i < 100 { "acc_0$i" } else { "acc_$i" }
+        recs.push(.Node(["accounts", name.clone()]))
+        recs.push(.Value {
+            path: ["accounts", name, "data"]
+            value: std.bytes.of_str("{\"balance\":\"$i\"}")
+        })
+    }
+    let full = ledger_dat_encode_image(.Full64, recs)
+    let parser = ledger_stream_parser_new()
+    let reducer = ledger_stream_reducer_new()
+
+    // Feed in 256-byte chunks
+    let pos: u64 = 0
+    while pos < full.len() {
+        let end = if pos + 256 < full.len() { pos + 256 } else { full.len() }
+        let decoded = ledger_stream_parser_push(mut parser, full.slice(pos, end).view_of())?
+        for k in 0..decoded.len() {
+            ledger_stream_reducer_feed(mut reducer, decoded[k])?
+        }
+        pos = end
+    }
+    assert parser.reached_eof
+    assert reducer.accounts_count == 300
+    assert reducer.max_stack_depth == 3
+    let root = ledger_stream_reducer_finish(mut reducer)
+    assert irmin_hash_to_hex(root).len() == 128
+}

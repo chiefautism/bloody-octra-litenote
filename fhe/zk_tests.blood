@@ -1,0 +1,147 @@
+// Real BN254 Groth16 ZK verification & guest_receipt tests using native Herumi mcl.
+
+priv fn zk_alloc_zeros(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(0u8)
+    }
+    v
+}
+
+test "mcl BN254 init and real Groth16 proof verification across 0, 2, and 5 public inputs" {
+    provide { ZkNative } {
+        zk_init() catch { ZkError { .. } => { assert false; return } }
+
+        let counts: [u32; 3] = [0u32, 2u32, 5u32]
+        for idx in 0..3u64 {
+            let n = counts[idx]
+            let vk_len = zk_vk_size_for_inputs(n)
+            let in_len = n.to_u64() * ZK_FE_SIZE
+            let vk = zk_alloc_zeros(vk_len)
+            let pf = zk_alloc_zeros(ZK_PROOF_SIZE)
+            let ins = zk_alloc_zeros(if in_len > 0 { in_len } else { 1 })
+
+            let rc = ZkNative.make_valid_groth16_bn254(
+                n,
+                mut vk.items.slice_mut(0, vk_len),
+                mut pf.items.slice_mut(0, ZK_PROOF_SIZE),
+                mut ins.items.slice_mut(0, if in_len > 0 { in_len } else { 1 }),
+            )
+            assert rc == 1i32
+
+            let in_slice = ins.slice(0, in_len)
+            let ok = zk_groth16_verify_bn254(vk.view_of(), pf.view_of(), in_slice.view_of()) catch {
+                ZkError { .. } => { assert false; return }
+            }
+            assert ok
+        }
+    }
+}
+
+test "BN254 Groth16 rejects tampered proof, tampered input, non-canonical field, bad magic, and infinity" {
+    provide { ZkNative } {
+        let n: u32 = 2u32
+        let vk_len = zk_vk_size_for_inputs(n)
+        let in_len = n.to_u64() * ZK_FE_SIZE
+        let vk = zk_alloc_zeros(vk_len)
+        let pf = zk_alloc_zeros(ZK_PROOF_SIZE)
+        let ins = zk_alloc_zeros(in_len)
+
+        let rc = ZkNative.make_valid_groth16_bn254(
+            n,
+            mut vk.items.slice_mut(0, vk_len),
+            mut pf.items.slice_mut(0, ZK_PROOF_SIZE),
+            mut ins.items.slice_mut(0, in_len),
+        )
+        assert rc == 1i32
+
+        // Baseline valid
+        let base_ok = zk_groth16_verify_bn254(vk.view_of(), pf.view_of(), ins.view_of()) catch {
+            ZkError { .. } => { assert false; return }
+        }
+        assert base_ok
+
+        // 1. Tampered proof byte
+        let bad_pf = pf.clone()
+        bad_pf[ZK_PROOF_SIZE - 1] = bad_pf[ZK_PROOF_SIZE - 1] ^ 1u8
+        let r1 = zk_groth16_verify_bn254(vk.view_of(), bad_pf.view_of(), ins.view_of()) catch {
+            ZkError { .. } => { assert false; return }
+        }
+        assert !r1
+
+        // 2. Tampered public input
+        let bad_ins = ins.clone()
+        bad_ins[in_len - 1] = bad_ins[in_len - 1] ^ 1u8
+        let r2 = zk_groth16_verify_bn254(vk.view_of(), pf.view_of(), bad_ins.view_of()) catch {
+            ZkError { .. } => { assert false; return }
+        }
+        assert !r2
+
+        // 3. Non-canonical Fr scalar (0xFF..FF >= r)
+        let non_canon = ins.clone()
+        for i in 0..32u64 {
+            non_canon[i] = 0xFFu8
+        }
+        let r3 = zk_groth16_verify_bn254(vk.view_of(), pf.view_of(), non_canon.view_of()) catch {
+            ZkError { .. } => { assert false; return }
+        }
+        assert !r3
+
+        // 4. Wrong magic in proof (OG16P2) and VK (OG16V2)
+        let bad_magic_pf = pf.clone()
+        bad_magic_pf[5] = '2'
+        let r4 = zk_groth16_verify_bn254(vk.view_of(), bad_magic_pf.view_of(), ins.view_of()) catch {
+            ZkError { .. } => { assert false; return }
+        }
+        assert !r4
+
+        let bad_magic_vk = vk.clone()
+        bad_magic_vk[5] = '2'
+        let r5 = zk_groth16_verify_bn254(bad_magic_vk.view_of(), pf.view_of(), ins.view_of()) catch {
+            ZkError { .. } => { assert false; return }
+        }
+        assert !r5
+
+        // 5. Point at infinity (all-zero A in proof)
+        let inf_pf = pf.clone()
+        for i in 6..70u64 {
+            inf_pf[i] = 0u8
+        }
+        let r6 = zk_groth16_verify_bn254(vk.view_of(), inf_pf.view_of(), ins.view_of()) catch {
+            ZkError { .. } => { assert false; return }
+        }
+        assert !r6
+    }
+}
+
+test "guest_receipt and owner_receipt framing, public_field masking, and VK size" {
+    provide { ZkNative } {
+        let vk = zk_guest_vk_bytes()
+        assert vk.len() == zk_vk_size_for_inputs(5u32)
+
+        let pub_field = zk_guest_public_field(std.bytes.of_str("octra-public").view_of())
+        assert (pub_field[0] & 0xE0u8) == 0u8
+
+        // Well-framed 356-byte receipt with bogus proof points must return false (not crash)
+        let receipt = zk_alloc_zeros(ZK_GUEST_RECEIPT_SIZE)
+        receipt[0] = 0x43u8
+        receipt[1] = 0x88u8
+        receipt[2] = 0xa2u8
+        receipt[3] = 0x1cu8
+        let rec = zk_guest_recursion_hash()
+        for i in 0..32u64 {
+            receipt[36 + i] = rec[i]
+        }
+        let ok_owner = zk_verify_owner_receipt(std.bytes.of_str("octra-public").view_of(), receipt.view_of()) catch {
+            ZkError { .. } => { assert false; return }
+        }
+        assert !ok_owner
+
+        // Wrong length receipt returns false
+        let short = zk_alloc_zeros(100)
+        let ok_short = zk_verify_owner_receipt(std.bytes.of_str("octra-public").view_of(), short.view_of()) catch {
+            ZkError { .. } => { assert false; return }
+        }
+        assert !ok_short
+    }
+}

@@ -1,0 +1,801 @@
+// Live Octra mainnet P2P epoch catchup client over binary OCE1 TCP:
+//   QUERY_EPOCH_ROOT (0x34) / EPOCH_ROOT_RESPONSE (0x35)
+//   QUERY_BUNDLE (0x36) / BUNDLE_RESPONSE (0x37)
+//   QUERY_CATCHUP_RANGE_V2 (0x3a) / CATCHUP_RANGE_RESPONSE_V2 (0x3b)
+// Ported 1:1 from lite_node (mainnet branch):
+//   lib/consensus/{c_codec.ml,c_hash.ml,c_reward_source.ml,c_driver.ml}.
+
+priv fn mc_get_str(mut r: OceReader, max: u64) -> str fails { OceError } {
+    let b = r.get_bytes_limited(max)?
+    std.text.from_utf8(b) catch {
+        std.Malformed { .. } => fail OceError { msg: "mainnet catchup: invalid utf8" }
+    }
+}
+
+priv fn mc_get_sig64_str(mut r: OceReader) -> [u8; 64] fails { OceError } {
+    let b = r.get_bytes_limited(64)?
+    if b.len() != 64 {
+        fail OceError { msg: "mainnet catchup: bad signature length" }
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        out[i] = b[i]
+    }
+    out
+}
+
+priv fn mc_get_bytes32_prefixed(mut r: OceReader) -> [u8; 32] fails { OceError } {
+    let b = r.get_bytes_limited(32)?
+    if b.len() != 32 {
+        fail OceError { msg: "mainnet catchup: bad 32-byte field length" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = b[i]
+    }
+    out
+}
+
+priv fn mc_check_eof(r: OceReader) fails { OceError } {
+    if r.remaining() != 0 {
+        fail OceError { msg: "mainnet catchup: trailing bytes" }
+    }
+}
+
+priv fn mc_bytes_eq32(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// --- QUERY_EPOCH_ROOT (0x34) / EPOCH_ROOT_RESPONSE (0x35) ---
+
+pub struct MainnetCatchupEpochRootQuery {
+    pub chain_id: str
+    pub epoch_id: u64
+}
+
+pub struct MainnetCatchupEpochRootResponse {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub state_root: Option<[u8; 32]>
+    pub responder_addr: str
+    pub responder_head_epoch: u64
+    pub signature: [u8; 64]
+}
+
+pub fn mainnet_catchup_encode_epoch_root_query(q: MainnetCatchupEpochRootQuery) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(q.chain_id)
+    w.put_u64(q.epoch_id)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_catchup_decode_epoch_root_query(raw: [u8]) -> MainnetCatchupEpochRootQuery fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mc_get_str(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    mc_check_eof(r)?
+    MainnetCatchupEpochRootQuery { chain_id, epoch_id }
+}
+
+pub fn mainnet_catchup_epoch_root_sign_bytes(resp: MainnetCatchupEpochRootResponse) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(resp.chain_id)
+    w.put_u64(resp.epoch_id)
+    w.put_opt_hash32(resp.state_root)
+    w.put_str(resp.responder_addr)
+    w.put_u64(resp.responder_head_epoch)
+    hash("octra:epoch_root_response", w.as_bytes())
+}
+
+pub fn mainnet_catchup_verify_epoch_root_response(
+    resp: MainnetCatchupEpochRootResponse,
+    pubkey: [u8; 32],
+) -> bool {
+    let msg = mainnet_catchup_epoch_root_sign_bytes(resp)
+    match std.crypto.ed25519_verify_bytes(pubkey, msg, resp.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn mainnet_catchup_encode_epoch_root_response(resp: MainnetCatchupEpochRootResponse) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(resp.chain_id)
+    w.put_u64(resp.epoch_id)
+    w.put_opt_hash32(resp.state_root)
+    w.put_str(resp.responder_addr)
+    w.put_u64(resp.responder_head_epoch)
+    w.put_bytes(resp.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_catchup_decode_epoch_root_response(
+    raw: [u8],
+) -> MainnetCatchupEpochRootResponse fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mc_get_str(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    let has_root = r.get_u8()?
+    let state_root: Option<[u8; 32]> = if has_root == 0u8 {
+        .None
+    } else if has_root == 1u8 {
+        .Some(r.get_hash32()?)
+    } else {
+        fail OceError { msg: "epoch_root_response: bad option tag" }
+    }
+    let responder_addr = mc_get_str(mut r, 128)?
+    let responder_head_epoch = r.get_u64()?
+    let signature = mc_get_sig64_str(mut r)?
+    mc_check_eof(r)?
+    MainnetCatchupEpochRootResponse {
+        chain_id
+        epoch_id
+        state_root
+        responder_addr
+        responder_head_epoch
+        signature
+    }
+}
+
+// --- QUERY_BUNDLE (0x36) / BUNDLE_RESPONSE (0x37) ---
+
+pub struct MainnetCatchupBundleQuery {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub proposal_id: [u8; 32]
+}
+
+pub struct MainnetCatchupBundleResponse {
+    pub chain_id: str
+    pub epoch_id: u64
+    pub proposal_id: [u8; 32]
+    pub responder_addr: str
+    pub tx_hashes: Vec<[u8; 32]>
+    pub txs_json: Vec<str>
+    pub receipts_json: Vec<str>
+    pub signature: [u8; 64]
+}
+
+pub fn mainnet_catchup_encode_bundle_query(q: MainnetCatchupBundleQuery) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(q.chain_id)
+    w.put_u64(q.epoch_id)
+    w.put_hash32(q.proposal_id)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_catchup_decode_bundle_query(raw: [u8]) -> MainnetCatchupBundleQuery fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mc_get_str(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    let proposal_id = r.get_hash32()?
+    mc_check_eof(r)?
+    MainnetCatchupBundleQuery { chain_id, epoch_id, proposal_id }
+}
+
+pub fn mainnet_catchup_bundle_sign_bytes(resp: MainnetCatchupBundleResponse) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(resp.chain_id)
+    w.put_u64(resp.epoch_id)
+    w.put_hash32(resp.proposal_id)
+    w.put_str(resp.responder_addr)
+    w.put_hash32_list(resp.tx_hashes)
+    w.put_str_list(resp.txs_json)
+    w.put_str_list(resp.receipts_json)
+    hash("octra:bundle_response", w.as_bytes())
+}
+
+pub fn mainnet_catchup_verify_bundle_response(
+    resp: MainnetCatchupBundleResponse,
+    pubkey: [u8; 32],
+) -> bool {
+    let msg = mainnet_catchup_bundle_sign_bytes(resp)
+    match std.crypto.ed25519_verify_bytes(pubkey, msg, resp.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn mainnet_catchup_encode_bundle_response(resp: MainnetCatchupBundleResponse) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(resp.chain_id)
+    w.put_u64(resp.epoch_id)
+    w.put_hash32(resp.proposal_id)
+    w.put_str(resp.responder_addr)
+    w.put_hash32_list(resp.tx_hashes)
+    w.put_str_list(resp.txs_json)
+    w.put_str_list(resp.receipts_json)
+    w.put_bytes(resp.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_catchup_decode_bundle_response(
+    raw: [u8],
+) -> MainnetCatchupBundleResponse fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mc_get_str(mut r, 128)?
+    let epoch_id = r.get_u64()?
+    let proposal_id = r.get_hash32()?
+    let responder_addr = mc_get_str(mut r, 128)?
+    let tx_hash_n = r.get_u32()?.to_u64()
+    if tx_hash_n > 2048 {
+        fail OceError { msg: "bundle_response: too many tx_hashes" }
+    }
+    let tx_hashes: Vec<[u8; 32]> = Vec.with_capacity(tx_hash_n)
+    for _ in 0..tx_hash_n {
+        tx_hashes.push(r.get_hash32()?)
+    }
+    let tx_json_n = r.get_u32()?.to_u64()
+    if tx_json_n > 2048 {
+        fail OceError { msg: "bundle_response: too many txs_json" }
+    }
+    let txs_json: Vec<str> = Vec.with_capacity(tx_json_n)
+    for _ in 0..tx_json_n {
+        txs_json.push(mc_get_str(mut r, 8388608)?)
+    }
+    let rcpt_n = r.get_u32()?.to_u64()
+    if rcpt_n > 2048 {
+        fail OceError { msg: "bundle_response: too many receipts_json" }
+    }
+    let receipts_json: Vec<str> = Vec.with_capacity(rcpt_n)
+    for _ in 0..rcpt_n {
+        receipts_json.push(mc_get_str(mut r, 8388608)?)
+    }
+    let signature = mc_get_sig64_str(mut r)?
+    mc_check_eof(r)?
+    MainnetCatchupBundleResponse {
+        chain_id
+        epoch_id
+        proposal_id
+        responder_addr
+        tx_hashes
+        txs_json
+        receipts_json
+        signature
+    }
+}
+
+// --- QUERY_CATCHUP_RANGE_V2 (0x3a) / CATCHUP_RANGE_RESPONSE_V2 (0x3b) ---
+
+pub struct MainnetCatchupRangeV2Query {
+    pub chain_id: str
+    pub request_id: [u8; 32]
+    pub from_epoch: u64
+    pub max_epochs: u32
+}
+
+// Builds the 32-byte complete catchup request_id prefixed with "OCRFULL2" matching C_hash.mark_complete_catchup_request.
+pub fn mainnet_catchup_make_complete_request_id(digest: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = digest
+    let tag = std.bytes.of_str("OCRFULL2")
+    for i in 0..8u64 {
+        out[i] = tag[i]
+    }
+    out
+}
+
+pub fn mainnet_catchup_is_complete_request_id(req_id: [u8; 32]) -> bool {
+    let tag = std.bytes.of_str("OCRFULL2")
+    for i in 0..8u64 {
+        if req_id[i] != tag[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn mainnet_catchup_encode_range_query(q: MainnetCatchupRangeV2Query) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(q.chain_id)
+    w.put_bytes(q.request_id)
+    w.put_u64(q.from_epoch)
+    w.put_u32(q.max_epochs)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_catchup_decode_range_query(raw: [u8]) -> MainnetCatchupRangeV2Query fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mc_get_str(mut r, 128)?
+    let request_id = mc_get_bytes32_prefixed(mut r)?
+    let from_epoch = r.get_u64()?
+    let max_epochs = r.get_u32()?
+    if max_epochs == 0u32 || max_epochs > 16u32 {
+        fail OceError { msg: "catchup_range_query: max_epochs out of range" }
+    }
+    mc_check_eof(r)?
+    MainnetCatchupRangeV2Query {
+        chain_id
+        request_id
+        from_epoch
+        max_epochs
+    }
+}
+
+pub struct MainnetCatchupRewardMember {
+    pub address: str
+    pub public_key: Option<[u8; 32]>
+    pub weight: str
+}
+
+pub struct MainnetCatchupRewardSource {
+    pub proposer_addr: str
+    pub proposer_public_key: Option<[u8; 32]>
+    pub members: Vec<MainnetCatchupRewardMember>
+}
+
+priv fn mc_put_opt_pk(mut w: OceWriter, opt: Option<[u8; 32]>) {
+    match opt {
+        .None => w.put_u8(0u8)
+        .Some(pk) => {
+            w.put_u8(1u8)
+            w.put_bytes(pk)
+        }
+    }
+}
+
+priv fn mc_get_opt_pk(mut r: OceReader) -> Option<[u8; 32]> fails { OceError } {
+    let tag = r.get_u8()?
+    if tag == 0u8 {
+        return .None
+    }
+    if tag == 1u8 {
+        return .Some(mc_get_bytes32_prefixed(mut r)?)
+    }
+    fail OceError { msg: "reward_source: bad opt pk tag" }
+}
+
+priv fn mc_encode_reward_source(mut w: OceWriter, src: MainnetCatchupRewardSource) {
+    w.put_str(src.proposer_addr)
+    mc_put_opt_pk(mut w, src.proposer_public_key)
+    w.put_u32(src.members.len().to_u32())
+    for i in 0..src.members.len() {
+        let m = src.members[i]
+        w.put_str(m.address)
+        mc_put_opt_pk(mut w, m.public_key)
+        w.put_str(m.weight)
+    }
+}
+
+priv fn mc_decode_reward_source(mut r: OceReader) -> MainnetCatchupRewardSource fails { OceError } {
+    let proposer_addr = mc_get_str(mut r, 128)?
+    let proposer_public_key = mc_get_opt_pk(mut r)?
+    let count = r.get_u32()?.to_u64()
+    if count > 4096 {
+        fail OceError { msg: "reward_source: too many members" }
+    }
+    let members: Vec<MainnetCatchupRewardMember> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let address = mc_get_str(mut r, 128)?
+        let public_key = mc_get_opt_pk(mut r)?
+        let weight = mc_get_str(mut r, 256)?
+        members.push(MainnetCatchupRewardMember { address, public_key, weight })
+    }
+    MainnetCatchupRewardSource {
+        proposer_addr
+        proposer_public_key
+        members
+    }
+}
+
+pub struct MainnetCatchupEpochRecord {
+    pub epoch_id: u64
+    pub prev_state_root: [u8; 32]
+    pub state_root: [u8; 32]
+    pub tx_list_hash: [u8; 32]
+    pub tx_hashes: Vec<[u8; 32]>
+    pub txs_json: Vec<str>
+    pub receipt_root: [u8; 32]
+    pub receipts_json: Vec<str>
+    pub epoch_ts_bits: u64
+    pub creator_addr: str
+    pub commit_round: u32
+    pub reward_source: MainnetCatchupRewardSource
+    pub finalize_bytes: Vec<u8>
+    pub validator_set_bytes: Vec<u8>
+    pub finalize_summary: MainnetFinalizeSummary
+}
+
+pub struct MainnetCatchupRangeResponse {
+    pub chain_id: str
+    pub request_id: [u8; 32]
+    pub status: str
+    pub error_code: Option<str>
+    pub records: Vec<MainnetCatchupEpochRecord>
+    pub next_epoch: Option<u64>
+    pub responder_addr: str
+    pub signature: [u8; 64]
+}
+
+priv fn mc_encode_epoch_record_full(mut w: OceWriter, rec: MainnetCatchupEpochRecord) {
+    w.put_u64(rec.epoch_id)
+    w.put_hash32(rec.prev_state_root)
+    w.put_hash32(rec.state_root)
+    w.put_hash32(rec.tx_list_hash)
+    w.put_hash32_list(rec.tx_hashes)
+    w.put_str_list(rec.txs_json)
+    w.put_hash32(rec.receipt_root)
+    w.put_str_list(rec.receipts_json)
+    w.put_u64(rec.epoch_ts_bits)
+    w.put_str(rec.creator_addr)
+    w.put_u32(rec.commit_round)
+    mc_encode_reward_source(mut w, rec.reward_source)
+    w.put_bytes(rec.finalize_bytes.view_of())
+    w.put_bytes(rec.validator_set_bytes.view_of())
+}
+
+priv fn mc_decode_epoch_record_full(mut r: OceReader) -> MainnetCatchupEpochRecord fails { OceError } {
+    let epoch_id = r.get_u64()?
+    let prev_state_root = r.get_hash32()?
+    let state_root = r.get_hash32()?
+    let tx_list_hash = r.get_hash32()?
+    let txh_n = r.get_u32()?.to_u64()
+    if txh_n > 2048 {
+        fail OceError { msg: "catchup_record: too many tx_hashes" }
+    }
+    let tx_hashes: Vec<[u8; 32]> = Vec.with_capacity(txh_n)
+    for _ in 0..txh_n {
+        tx_hashes.push(r.get_hash32()?)
+    }
+    let txj_n = r.get_u32()?.to_u64()
+    if txj_n > 2048 {
+        fail OceError { msg: "catchup_record: too many txs_json" }
+    }
+    let txs_json: Vec<str> = Vec.with_capacity(txj_n)
+    for _ in 0..txj_n {
+        txs_json.push(mc_get_str(mut r, 8388608)?)
+    }
+    let receipt_root = r.get_hash32()?
+    let rcpt_n = r.get_u32()?.to_u64()
+    if rcpt_n > 2048 {
+        fail OceError { msg: "catchup_record: too many receipts_json" }
+    }
+    let receipts_json: Vec<str> = Vec.with_capacity(rcpt_n)
+    for _ in 0..rcpt_n {
+        receipts_json.push(mc_get_str(mut r, 8388608)?)
+    }
+    let epoch_ts_bits = r.get_u64()?
+    let creator_addr = mc_get_str(mut r, 128)?
+    let commit_round = r.get_u32()?
+    if commit_round > MAINNET_MAX_ROUND {
+        fail OceError { msg: "catchup_record: commit_round out of range" }
+    }
+    let reward_source = mc_decode_reward_source(mut r)?
+    let finalize_bytes = r.get_bytes_limited(33554432)?
+    let validator_set_bytes = r.get_bytes_limited(4194304)?
+    let finalize_summary = mainnet_decode_finalize_summary(finalize_bytes.view_of())?
+    MainnetCatchupEpochRecord {
+        epoch_id
+        prev_state_root
+        state_root
+        tx_list_hash
+        tx_hashes
+        txs_json
+        receipt_root
+        receipts_json
+        epoch_ts_bits
+        creator_addr
+        commit_round
+        reward_source
+        finalize_bytes
+        validator_set_bytes
+        finalize_summary
+    }
+}
+
+pub fn mainnet_catchup_range_response_complete_sign_bytes(
+    from_epoch: u64,
+    resp: MainnetCatchupRangeResponse,
+) -> [u8; 32] {
+    let w = OceWriter.new()
+    w.put_str(resp.chain_id)
+    w.put_hash32(resp.request_id)
+    w.put_str(resp.responder_addr)
+    w.put_u64(from_epoch)
+    w.put_str(resp.status)
+    match resp.error_code {
+        .None => w.put_u8(0u8)
+        .Some(ec) => {
+            w.put_u8(1u8)
+            w.put_str(ec)
+        }
+    }
+    w.put_u32(resp.records.len().to_u32())
+    for i in 0..resp.records.len() {
+        mc_encode_epoch_record_full(mut w, resp.records[i])
+    }
+    match resp.next_epoch {
+        .None => w.put_u8(0u8)
+        .Some(ne) => {
+            w.put_u8(1u8)
+            w.put_u64(ne)
+        }
+    }
+    hash("octra:catchup_range_response:complete", w.as_bytes())
+}
+
+pub fn mainnet_catchup_verify_range_response_full(
+    from_epoch: u64,
+    resp: MainnetCatchupRangeResponse,
+    pubkey: [u8; 32],
+) -> bool {
+    let msg = mainnet_catchup_range_response_complete_sign_bytes(from_epoch, resp)
+    match std.crypto.ed25519_verify_bytes(pubkey, msg, resp.signature) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+pub fn mainnet_catchup_encode_range_response_full(resp: MainnetCatchupRangeResponse) -> Vec<u8> {
+    let w = OceWriter.new()
+    w.put_str(resp.chain_id)
+    w.put_bytes(resp.request_id)
+    w.put_str(resp.status)
+    match resp.error_code {
+        .None => w.put_u8(0u8)
+        .Some(ec) => {
+            w.put_u8(1u8)
+            w.put_str(ec)
+        }
+    }
+    w.put_u32(resp.records.len().to_u32())
+    for i in 0..resp.records.len() {
+        mc_encode_epoch_record_full(mut w, resp.records[i])
+    }
+    match resp.next_epoch {
+        .None => w.put_u8(0u8)
+        .Some(ne) => {
+            w.put_u8(1u8)
+            w.put_u64(ne)
+        }
+    }
+    w.put_str(resp.responder_addr)
+    w.put_bytes(resp.signature)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn mainnet_catchup_decode_range_response_full(
+    raw: [u8],
+) -> MainnetCatchupRangeResponse fails { OceError } {
+    let r = OceReader.from_bytes(raw)
+    let chain_id = mc_get_str(mut r, 128)?
+    let request_id = mc_get_bytes32_prefixed(mut r)?
+    let status = mc_get_str(mut r, 64)?
+    let err_tag = r.get_u8()?
+    let error_code: Option<str> = if err_tag == 0u8 {
+        .None
+    } else if err_tag == 1u8 {
+        .Some(mc_get_str(mut r, 256)?)
+    } else {
+        fail OceError { msg: "catchup_range_response: bad error_code tag" }
+    }
+    let rec_n = r.get_u32()?.to_u64()
+    if rec_n > 16 {
+        fail OceError { msg: "catchup_range_response: too many records" }
+    }
+    let records: Vec<MainnetCatchupEpochRecord> = Vec.with_capacity(rec_n)
+    for _ in 0..rec_n {
+        records.push(mc_decode_epoch_record_full(mut r)?)
+    }
+    let next_tag = r.get_u8()?
+    let next_epoch: Option<u64> = if next_tag == 0u8 {
+        .None
+    } else if next_tag == 1u8 {
+        .Some(r.get_u64()?)
+    } else {
+        fail OceError { msg: "catchup_range_response: bad next_epoch tag" }
+    }
+    let responder_addr = mc_get_str(mut r, 128)?
+    let signature = mc_get_sig64_str(mut r)?
+    mc_check_eof(r)?
+    MainnetCatchupRangeResponse {
+        chain_id
+        request_id
+        status
+        error_code
+        records
+        next_epoch
+        responder_addr
+        signature
+    }
+}
+
+// Verifies sequential epoch chaining and finalize header consistency across a batch of catchup records.
+pub fn mainnet_catchup_verify_chain(records: Vec<MainnetCatchupEpochRecord>) -> bool {
+    for i in 0..records.len() {
+        let rec = records[i]
+        if rec.finalize_summary.epoch_id != rec.epoch_id {
+            return false
+        }
+        if !mc_bytes_eq32(rec.finalize_summary.proposed_state_root, rec.state_root) {
+            return false
+        }
+        if i > 0 {
+            let prev = records[i - 1]
+            if rec.epoch_id != prev.epoch_id + 1 {
+                return false
+            }
+            if !mc_bytes_eq32(rec.prev_state_root, prev.state_root) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// --- Live TCP catchup loop helpers ---
+
+// Reads frames until `want_msg_type` arrives, replying PONG to PING and skipping async gossip.
+pub fn mainnet_catchup_recv_matching(
+    fd: std.os.Fd,
+    want_msg_type: u8,
+    max_skip: u64,
+) -> Frame needs { std.sys.Net } fails { FrameError, std.sys.IoError } {
+    for _ in 0..max_skip {
+        let f = recv_frame_tcp(fd)?
+        if f.msg_type == want_msg_type {
+            return f
+        }
+        if f.msg_type == MSG_PING {
+            send_frame_tcp(fd, Frame { msg_type: MSG_PONG, payload: f.payload })?
+        }
+    }
+    fail FrameError { msg: "mainnet_catchup: response frame not received within skip limit" }
+}
+
+pub fn mainnet_catchup_query_epoch_root(
+    addr: std.sys.SocketAddr,
+    cfg: NetworkConfig,
+    seed: [u8; 32],
+    nonce: [u8; 32],
+    epoch_id: u64,
+) -> MainnetCatchupEpochRootResponse needs { std.sys.Net } fails { FrameError, OceError, std.sys.IoError, std.Malformed } {
+    let ack_opt: Option<P2pHelloAck> = .None
+    let fd = connect_octra_mainnet_peer_fd(addr, cfg, seed, nonce, mut ack_opt)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let .Some(ack) = ack_opt else { fail FrameError { msg: "missing handshake ack" } }
+
+    let q_pl = mainnet_catchup_encode_epoch_root_query(MainnetCatchupEpochRootQuery {
+        chain_id: cfg.chain_id.clone()
+        epoch_id
+    })
+    send_frame_tcp(fd, Frame { msg_type: MSG_QUERY_EPOCH_ROOT, payload: move q_pl })?
+    let resp_f = mainnet_catchup_recv_matching(fd, MSG_EPOCH_ROOT_RESPONSE, 64)?
+    let resp = mainnet_catchup_decode_epoch_root_response(resp_f.payload.view_of())?
+    if !mainnet_catchup_verify_epoch_root_response(resp, ack.hello.pubkey) {
+        fail FrameError { msg: "epoch_root_response: invalid Ed25519 signature" }
+    }
+    resp
+}
+
+pub fn mainnet_catchup_fetch_range_v2(
+    addr: std.sys.SocketAddr,
+    cfg: NetworkConfig,
+    seed: [u8; 32],
+    nonce: [u8; 32],
+    from_epoch: u64,
+    max_epochs: u32,
+) -> MainnetCatchupRangeResponse needs { std.sys.Net } fails { FrameError, OceError, std.sys.IoError, std.Malformed } {
+    let ack_opt: Option<P2pHelloAck> = .None
+    let fd = connect_octra_mainnet_peer_fd(addr, cfg, seed, nonce, mut ack_opt)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let .Some(ack) = ack_opt else { fail FrameError { msg: "missing handshake ack" } }
+
+    let req_digest = hash("octra:catchup_range_request_id", nonce)
+    let req_id = mainnet_catchup_make_complete_request_id(req_digest)
+    let q_pl = mainnet_catchup_encode_range_query(MainnetCatchupRangeV2Query {
+        chain_id: cfg.chain_id.clone()
+        request_id: req_id
+        from_epoch
+        max_epochs
+    })
+    send_frame_tcp(fd, Frame { msg_type: MSG_QUERY_CATCHUP_RANGE_V2, payload: move q_pl })?
+    let resp_f = mainnet_catchup_recv_matching(fd, MSG_CATCHUP_RANGE_RESPONSE_V2, 64)?
+    let resp = mainnet_catchup_decode_range_response_full(resp_f.payload.view_of())?
+    if !mc_bytes_eq32(resp.request_id, req_id) {
+        fail FrameError { msg: "catchup_range_response: request_id mismatch" }
+    }
+    if !mainnet_catchup_verify_range_response_full(from_epoch, resp, ack.hello.pubkey) {
+        fail FrameError { msg: "catchup_range_response: invalid Ed25519 signature" }
+    }
+    if !mainnet_catchup_verify_chain(resp.records) {
+        fail FrameError { msg: "catchup_range_response: broken epoch chain" }
+    }
+    resp
+}
+
+pub fn mainnet_catchup_fetch_bundle(
+    addr: std.sys.SocketAddr,
+    cfg: NetworkConfig,
+    seed: [u8; 32],
+    nonce: [u8; 32],
+    epoch_id: u64,
+    proposal_id: [u8; 32],
+) -> MainnetCatchupBundleResponse needs { std.sys.Net } fails { FrameError, OceError, std.sys.IoError, std.Malformed } {
+    let ack_opt: Option<P2pHelloAck> = .None
+    let fd = connect_octra_mainnet_peer_fd(addr, cfg, seed, nonce, mut ack_opt)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let .Some(ack) = ack_opt else { fail FrameError { msg: "missing handshake ack" } }
+
+    let q_pl = mainnet_catchup_encode_bundle_query(MainnetCatchupBundleQuery {
+        chain_id: cfg.chain_id.clone()
+        epoch_id
+        proposal_id
+    })
+    send_frame_tcp(fd, Frame { msg_type: MSG_QUERY_BUNDLE, payload: move q_pl })?
+    let resp_f = mainnet_catchup_recv_matching(fd, MSG_BUNDLE_RESPONSE, 64)?
+    let resp = mainnet_catchup_decode_bundle_response(resp_f.payload.view_of())?
+    if !mainnet_catchup_verify_bundle_response(resp, ack.hello.pubkey) {
+        fail FrameError { msg: "bundle_response: invalid Ed25519 signature" }
+    }
+    resp
+}
+
+pub struct MainnetCatchupWindowResult {
+    pub peer_addr: str
+    pub peer_best_epoch: u64
+    pub records: Vec<MainnetCatchupEpochRecord>
+    pub chain_valid: bool
+}
+
+pub fn mainnet_catchup_sync_window(
+    addr: std.sys.SocketAddr,
+    cfg: NetworkConfig,
+    seed: [u8; 32],
+    nonce: [u8; 32],
+    from_epoch: u64,
+    to_epoch: u64,
+) -> MainnetCatchupWindowResult needs { std.sys.Net } fails { FrameError, OceError, std.sys.IoError, std.Malformed } {
+    let ack_opt: Option<P2pHelloAck> = .None
+    let fd = connect_octra_mainnet_peer_fd(addr, cfg, seed, nonce, mut ack_opt)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let .Some(ack) = ack_opt else { fail FrameError { msg: "missing handshake ack" } }
+
+    let all: Vec<MainnetCatchupEpochRecord> = []
+    let cursor = from_epoch
+    let step_idx: u64 = 0
+    while cursor <= to_epoch {
+        let rem = to_epoch - cursor + 1
+        let batch: u32 = if rem > 16 { 16u32 } else { rem.to_u32() }
+        let tag_w = OceWriter.new()
+        tag_w.put_hash32(nonce)
+        tag_w.put_u64(step_idx)
+        let req_id = mainnet_catchup_make_complete_request_id(hash("octra:catchup_range_request_id", tag_w.as_bytes()))
+        let q_pl = mainnet_catchup_encode_range_query(MainnetCatchupRangeV2Query {
+            chain_id: cfg.chain_id.clone()
+            request_id: req_id
+            from_epoch: cursor
+            max_epochs: batch
+        })
+        send_frame_tcp(fd, Frame { msg_type: MSG_QUERY_CATCHUP_RANGE_V2, payload: move q_pl })?
+        let resp_f = mainnet_catchup_recv_matching(fd, MSG_CATCHUP_RANGE_RESPONSE_V2, 64)?
+        let resp = mainnet_catchup_decode_range_response_full(resp_f.payload.view_of())?
+        if !mc_bytes_eq32(resp.request_id, req_id) {
+            fail FrameError { msg: "sync_window: request_id mismatch" }
+        }
+        if !mainnet_catchup_verify_range_response_full(cursor, resp, ack.hello.pubkey) {
+            fail FrameError { msg: "sync_window: invalid Ed25519 signature" }
+        }
+        if resp.records.len() == 0 {
+            break
+        }
+        let last_ep = cursor
+        for rec in move resp.records {
+            last_ep = rec.epoch_id
+            all.push(move rec)
+        }
+        cursor = last_ep + 1
+        step_idx += 1
+    }
+    let chain_valid = mainnet_catchup_verify_chain(all)
+    MainnetCatchupWindowResult {
+        peer_addr: ack.hello.node_addr
+        peer_best_epoch: ack.hello.best_epoch
+        records: move all
+        chain_valid
+    }
+}

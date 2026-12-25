@@ -1,0 +1,188 @@
+// Exact 1:1 Irmin 3.11.0 / Irmin_pack_unix.KV(Conf) BLAKE2b-512 pre-hash encoding:
+// entries = 32, stable_hash = 256, contents_length_header = Some Varint, inode_child_order = Hash_bits.
+// Audited byte-for-byte against irmin/node.ml, irmin-pack/inode.ml, and repr/type_binary.ml.
+
+pub const IRMIN_HASH_ENTRIES: u64 = 32
+pub const IRMIN_HASH_STABLE_HASH: u64 = 256
+pub const IRMIN_HASH_MAX_DEPTH: u64 = 10 // floor(50 / log2(32)) per irmin-pack/inode.ml:51
+
+@derive(Copy, Eq, Show)
+pub enum IrminHashKind {
+    Node
+    Contents
+}
+
+@derive(Eq, Show)
+pub struct IrminHashEntry {
+    pub step: str
+    pub kind: IrminHashKind
+    pub hash: [u8; 64]
+}
+
+pub fn irmin_hash_write_varint(mut out: std.bytes.Bytes, v: u64) {
+    let cur = v
+    while cur >= 128 {
+        out.push_byte(((cur & 0x7f) | 0x80).to_u8())
+        cur = cur >> 7
+    }
+    out.push_byte((cur & 0x7f).to_u8())
+}
+
+// Irmin 3.11.0 Irmin_pack Contents pre-hash (Store.Contents.t):
+// pre_hash(raw) = 'B' (0x42) || raw -> BLAKE2b-512
+pub fn irmin_hash_contents_preimage(raw: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(1 + raw.len())
+    buf.push_byte(66u8) // 'B' prefix per Irmin_pack Contents.t
+    buf.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn irmin_hash_contents(raw: [u8]) -> [u8; 64] {
+    let pre = irmin_hash_contents_preimage(raw)
+    std.crypto.blake2b_512(pre.view_of())
+}
+
+// Exact MSB-first Hash_bits extraction per irmin-pack/inode.ml:124-149:
+// k = BLAKE2b-512(unboxed raw step bytes), log_entry = 5 (for entries = 32).
+pub fn irmin_hash_step_index(depth: u64, step: str) -> u64 {
+    let k = std.crypto.blake2b_512(std.bytes.of_str(step).view_of())
+    let log_entry: u64 = 5
+    let initial_bit_pos = log_entry * depth
+    let n = (initial_bit_pos / 8) % 64
+    let r = initial_bit_pos % 8
+    if r + log_entry <= 8 {
+        let i = k[n].to_u64()
+        let e0 = i >> (8 - log_entry - r)
+        e0 & (IRMIN_HASH_ENTRIES - 1)
+    } else {
+        let i0 = k[n].to_u64()
+        let to_read = 8 - r
+        let rest = log_entry - to_read
+        let mask = (1u64 << to_read) - 1
+        let r0 = (i0 & mask) << rest
+        let i1 = k[(n + 1) % 64].to_u64()
+        let r1 = i1 >> (8 - rest)
+        r0 + r1
+    }
+}
+
+priv fn ih_sort_entries(entries: Vec<IrminHashEntry>) -> Vec<IrminHashEntry> {
+    let keys: Vec<str> = Vec.with_capacity(entries.len())
+    let by_step: Map<str, IrminHashEntry> = Map.new()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        keys.push(e.step.clone())
+        by_step.insert(e.step.clone(), IrminHashEntry {
+            step: e.step.clone()
+            kind: e.kind
+            hash: e.hash
+        })
+    }
+    keys.sort()
+    let out: Vec<IrminHashEntry> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let .Some(e) = by_step.lookup(keys[i]) else { continue }
+        out.push(move e)
+    }
+    out
+}
+
+// Exact Irmin.Node.Hash_preimage.pre_hash (irmin/node.ml:224-273) for stable nodes (<= 256 entries):
+// "N" || varint(count) || reversed(StepMap) of (tag(0=Node,1=Contents) || varint(len(name)) || name || hash64)
+pub fn irmin_hash_values_preimage(entries: Vec<IrminHashEntry>) -> Vec<u8> {
+    let sorted = ih_sort_entries(entries)
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(78u8) // 'N' prefix per irmin/node.ml:244
+    irmin_hash_write_varint(mut buf, sorted.len())
+    // StepMap.to_seq |> fold_left cons yields descending lexicographical order
+    let idx = sorted.len()
+    while idx > 0 {
+        idx -= 1
+        let e = sorted[idx]
+        let tag = match e.kind {
+            .Node => 0u8
+            .Contents => 1u8
+        }
+        buf.push_byte(tag)
+        let sraw = std.bytes.of_str(e.step)
+        irmin_hash_write_varint(mut buf, sraw.len())
+        buf.push_bytes(sraw.view_of())
+        buf.push_bytes(e.hash)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+// Exact Irmin_pack.Inode.Bin.v = Values (step * value) list (irmin-pack/inode.ml:273):
+// 0x00 || varint(count) || ascending(step) of (varint(len(step)) || step || tag(0=Node,1=Contents) || hash64)
+priv fn ih_inode_values_leaf_hash(entries: Vec<IrminHashEntry>) -> [u8; 64] {
+    let sorted = ih_sort_entries(entries)
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0u8) // Bin.v Values variant tag
+    irmin_hash_write_varint(mut buf, sorted.len())
+    for i in 0..sorted.len() {
+        let e = sorted[i]
+        let sraw = std.bytes.of_str(e.step)
+        irmin_hash_write_varint(mut buf, sraw.len())
+        buf.push_bytes(sraw.view_of())
+        let tag = match e.kind {
+            .Node => 0u8
+            .Contents => 1u8
+        }
+        buf.push_byte(tag)
+        buf.push_bytes(e.hash)
+    }
+    std.crypto.blake2b_512(buf.view_of())
+}
+
+priv fn ih_hash_inode_values(entries: Vec<IrminHashEntry>) -> [u8; 64] {
+    let pre = irmin_hash_values_preimage(entries)
+    std.crypto.blake2b_512(pre.view_of())
+}
+
+// Exact Irmin_pack.Inode.Bin.v = Tree { depth; length; entries } (irmin-pack/inode.ml:266-274):
+// 0x01 || varint(depth) || varint(length) || varint(buckets.len) || (varint(index) || hash64)*
+priv fn ih_hash_inode_tree(depth: u64, entries: Vec<IrminHashEntry>) -> [u8; 64] {
+    if entries.len() <= IRMIN_HASH_ENTRIES || depth >= IRMIN_HASH_MAX_DEPTH {
+        return ih_inode_values_leaf_hash(entries)
+    }
+    let bucket_hashes: Vec<(u8, [u8; 64])> = []
+    for b in 0..IRMIN_HASH_ENTRIES {
+        let sub: Vec<IrminHashEntry> = []
+        for i in 0..entries.len() {
+            if irmin_hash_step_index(depth, entries[i].step) == b {
+                sub.push(IrminHashEntry {
+                    step: entries[i].step.clone()
+                    kind: entries[i].kind
+                    hash: entries[i].hash
+                })
+            }
+        }
+        if sub.len() > 0 {
+            let h = ih_hash_inode_tree(depth + 1, sub)
+            bucket_hashes.push((b.to_u8(), h))
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(1u8) // Bin.v Tree variant tag
+    irmin_hash_write_varint(mut buf, depth)
+    irmin_hash_write_varint(mut buf, entries.len())
+    irmin_hash_write_varint(mut buf, bucket_hashes.len())
+    for i in 0..bucket_hashes.len() {
+        let (idx, h) = bucket_hashes[i]
+        irmin_hash_write_varint(mut buf, idx.to_u64())
+        buf.push_bytes(h)
+    }
+    std.crypto.blake2b_512(buf.view_of())
+}
+
+pub fn irmin_hash_node(entries: Vec<IrminHashEntry>) -> [u8; 64] {
+    if entries.len() <= IRMIN_HASH_STABLE_HASH {
+        ih_hash_inode_values(entries)
+    } else {
+        ih_hash_inode_tree(0, entries)
+    }
+}
+
+pub fn irmin_hash_to_hex(h: [u8; 64]) -> str {
+    std.enc.hex_str(h)
+}
